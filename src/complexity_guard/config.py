@@ -21,6 +21,7 @@ DEFAULT_EXCLUDES = [
 
 _INT_FIELDS = (
     "max_loop_depth",
+    "warn_loop_depth",
     "max_complexity",
     "max_branches",
     "max_returns",
@@ -56,6 +57,7 @@ class Config:
     fail_on: str = "error"
     check_n_plus_one: bool = False
     warn_only_performance: bool = False
+    warn_loop_depth: int = 0
 
     def apply_strict_mode(self) -> None:
         """Примени строгие лимиты при включении строгого режима."""
@@ -218,6 +220,7 @@ def get_config(
     fail_on: str | None = None,
     check_n_plus_one: bool | None = None,
     warn_only_performance: bool | None = None,
+    warn_loop_depth: int | None = None,
 ) -> Config:
     """Собери итоговую конфигурацию с приоритетом CLI-флагов над pyproject.toml."""
     toml_path = config_file or find_pyproject_toml()
@@ -227,6 +230,7 @@ def get_config(
 
     cli_values = {
         "max_loop_depth": max_loop_depth,
+        "warn_loop_depth": warn_loop_depth,
         "max_complexity": max_complexity,
         "max_branches": max_branches,
         "max_returns": max_returns,

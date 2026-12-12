@@ -214,3 +214,26 @@ def test_cli_overrides_toml_and_can_demote_performance_errors(tmp_path, capsys) 
     file.write_text("for a in x:\n    for b in a:\n        for c in b:\n            pass\n", encoding="utf-8")
     assert run(args + ["--warn-only-performance", "--fail-on=error"]) == 1
     assert [(v["code"], v["severity"]) for v in json.loads(capsys.readouterr().out)] == [("CG001", "error")]
+
+
+
+def test_warn_loop_depth_toml_and_cli_thresholds(tmp_path, capsys) -> None:
+    file = tmp_path / "nested.py"
+    file.write_text("for group in groups:\n    for row in group:\n        use(row)\n", encoding="utf-8")
+    config = tmp_path / "pyproject.toml"
+    config.write_text("[tool.complexity-guard]\nmax-loop-depth = 2\nwarn-loop-depth = 2\n", encoding="utf-8")
+    args = ["--config", str(config), "--format=json", str(file)]
+
+    assert run(args) == 0
+    assert [(v["code"], v["severity"], v["loop_line"]) for v in json.loads(capsys.readouterr().out)] == [
+        ("CG013", "warning", 1),
+    ]
+    assert run(args + ["--fail-on=warning"]) == 1
+    assert json.loads(capsys.readouterr().out)[0]["code"] == "CG013"
+    assert run(args + ["--warn-loop-depth=0"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+    assert run(args + ["--max-loop-depth=1", "--warn-only-performance"]) == 1
+    assert [(v["code"], v["severity"]) for v in json.loads(capsys.readouterr().out)] == [
+        ("CG001", "error"),
+    ]

@@ -170,3 +170,58 @@ for row in rows:
 """
     violations = check_source(source, Config(check_n_plus_one=True))
     assert [(v.code, v.line) for v in violations] == [("CG011", 6)]
+
+
+
+def test_reviewed_loop_applies_only_to_the_following_header() -> None:
+    from complexity_guard.config import Config
+
+    source = """
+def run(groups, names: list):
+    for group in groups:
+        # complexity-guard: reviewed-loop — перебираем только три фиксированных статуса
+        for state in (
+            State.OPEN, State.DONE, State.STOPPED
+        ):
+            if state in names:
+                use(state)
+            # complexity-guard: reviewed-loop — перебираем только три фиксированных статуса
+            for item in group.items:
+                use(item)
+        for item in group.items:
+            use(item)
+"""
+    violations = check_source(source, Config(warn_loop_depth=2))
+    assert [(v.code, v.line) for v in violations if v.code in {"CG001", "CG005", "CG013"}] == [
+        ("CG005", 8), ("CG001", 11), ("CG013", 13),
+    ]
+
+
+def test_reviewed_loop_rejects_placeholder_distant_and_non_comment_markers() -> None:
+    from complexity_guard.config import Config
+
+    source = """
+for group in groups:
+    # complexity-guard: reviewed-loop
+    for a in group.a:
+        use(a)
+    # complexity-guard: reviewed-loop — TODO уточнить размер коллекции
+    for b in group.b:
+        use(b)
+    # complexity-guard: reviewed-loop — просто нужно отключить предупреждение
+    for c in group.c:
+        use(c)
+    # complexity-guard: reviewed-loop — ограничено количеством статусов
+
+    for d in group.d:
+        use(d)
+    source = "# complexity-guard: reviewed-loop — ограничено количеством статусов"
+    for e in group.e:  # noqa: CG013
+        use(e)
+      # complexity-guard: reviewed-loop — ограничено количеством статусов
+    for f in group.f:
+        use(f)
+"""
+    assert [v.line for v in check_source(source, Config(warn_loop_depth=2)) if v.code == "CG013"] == [
+        4, 7, 10, 14, 17, 20,
+    ]

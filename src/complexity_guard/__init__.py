@@ -3,7 +3,7 @@
 from .checker import ComplexityChecker, Violation, check_file, check_source
 from .config import Config
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = [
     "ComplexityChecker",
     "Config",

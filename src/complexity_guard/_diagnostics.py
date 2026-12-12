@@ -22,6 +22,7 @@ _MESSAGES = {
         "CG010": "Индекс '{target}' строится при каждом обращении, что может дать O(N×M). Постройте его до цикла",
         "CG011": "Повторная сортировка '{target}' может дать O(N×M log M). Проверьте, можно ли один раз отсортировать данные до цикла",
         "CG012": "'{target}' может выполнять запрос к БД на каждый элемент. Проверьте, можно ли загрузить данные одним запросом или пакетами",
+        "CG013": "Вложенный цикл глубины {depth}. Проверьте объём повторного обхода или укажите причину в отметке reviewed-loop",
     },
     "en": {
         "CG001": "Loop nesting depth {depth} exceeds limit of {limit}. Consider replacing repeated searches with an index",
@@ -36,6 +37,7 @@ _MESSAGES = {
         "CG010": "Index '{target}' is rebuilt at each lookup and can cost O(N×M). Build it before the loop",
         "CG011": "Repeated sorting of '{target}' can cost O(N×M log M). Check whether the data can be sorted once before the loop",
         "CG012": "'{target}' can issue a database query per item. Consider fetching the data in a single query or in batches",
+        "CG013": "Nested loop at depth {depth}. Check the repeated work or document the reason with a reviewed-loop comment",
     },
 }
 _LOOP_LOCATION = {"ru": "Строка внешнего цикла: {line}.", "en": "Outer loop at line {line}."}
@@ -54,6 +56,16 @@ _ADVICE = {
     },
 }
 _NOQA = re.compile(r"^#\s*noqa\b(?:\s*:\s*([a-z0-9_]+(?:\s*,\s*[a-z0-9_]+)*))?", re.IGNORECASE)
+
+_REVIEWED_LOOP = re.compile(r"^#\s*complexity-guard:\s*reviewed-loop\s+[-–—]\s+(.+)$")
+_REASON_WORD = re.compile(r"[^\W\d_]{3,}")
+_PLACEHOLDERS = frozenset({
+    "todo", "tbd", "fixme", "reason", "reviewed", "loop", "ok", "okay", "yes", "just",
+    "needed", "necessary", "here", "suppress", "warning", "approved", "fine", "because",
+    "причина", "причину", "пример", "здесь", "указать", "проверено", "одобрено", "окей",
+    "нужно", "надо", "необходимо", "потом", "пока", "так", "это", "просто", "почему",
+    "потому", "что", "цикл", "вложенный", "отключить", "предупреждение", "шум", "лишний",
+})
 
 
 @dataclass(frozen=True)
@@ -79,20 +91,36 @@ def display(node: ast.AST) -> str:
     return label if len(label) <= 100 else label[:97] + "..."
 
 
-def parse_suppressions(source: str) -> dict[int, set[str]]:
-    if "noqa" not in source.lower():
-        return {}
-    result: dict[int, set[str]] = {}
+def parse_comments(source: str, review_loops: bool) -> tuple[dict[int, set[str]], dict[int, int]]:
+    """Собрать noqa и отметки проверки из комментариев."""
+    suppressions: dict[int, set[str]] = {}
+    reviewed: dict[int, int] = {}
+    if "noqa" not in source.lower() and not (review_loops and "reviewed-loop" in source):
+        return suppressions, reviewed
     try:
         for token in tokenize.generate_tokens(StringIO(source).readline):
-            if token.type == tokenize.COMMENT and (match := _NOQA.match(token.string)):
-                result[token.start[0]] = (
+            if token.type != tokenize.COMMENT:
+                continue
+            line, column = token.start
+            if match := _NOQA.match(token.string):
+                suppressions[line] = (
                     {code.strip().upper() for code in match[1].split(",")}
                     if match[1] else {"*"}
                 )
+            if review_loops and not token.line[:column].strip():
+                if (match := _REVIEWED_LOOP.fullmatch(token.string)) and meaningful_reason(match[1]):
+                    reviewed[line] = column
     except (tokenize.TokenError, SyntaxError):
         pass
-    return result
+    return suppressions, reviewed
+
+
+def meaningful_reason(reason: str) -> bool:
+    words = _REASON_WORD.findall(reason.casefold())
+    if not words or words[0] in {"todo", "tbd", "fixme", "потом"}:
+        return False
+    specific = set(words) - _PLACEHOLDERS
+    return len(specific) >= 2 and sum(map(len, specific)) >= 8
 
 
 def suppressed(code: str, line: int, suppressions: dict[int, set[str]], header: list[int] | None = None) -> bool:

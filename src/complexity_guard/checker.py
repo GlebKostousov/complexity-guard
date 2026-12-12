@@ -4,7 +4,7 @@ import ast
 from pathlib import Path
 import re
 
-from ._diagnostics import Violation, display, message, parse_suppressions, suppressed
+from ._diagnostics import Violation, display, message, parse_comments, suppressed
 from ._facts import COMPREHENSIONS, FUNCTIONS, GROWTH, SMALL, child_collection_root, loaded_names, simple_path, target_names
 from ._flow import FlowVisitor, Repeat
 from ._values import reference
@@ -46,10 +46,14 @@ def valid_positional(node: ast.Call, minimum: int, maximum: int) -> bool:
 class ComplexityChecker(FlowVisitor):
     """Находить нарушения по локальным фактам и стеку повторений."""
 
-    def __init__(self, config: Config, suppressions: dict[int, set[str]]) -> None:
+    def __init__(
+        self, config: Config, suppressions: dict[int, set[str]],
+        reviewed_loops: dict[int, int] | None = None,
+    ) -> None:
         super().__init__(track_iterations=config.check_n_plus_one)
         self.config = config
         self.suppressions = suppressions
+        self.reviewed_loops = reviewed_loops or {}
         self.violations: list[Violation] = []
         self._covered: set[ast.AST] = set()
 
@@ -57,9 +61,9 @@ class ComplexityChecker(FlowVisitor):
         self, code: str, node: ast.AST, symbol: str, loop: Repeat | None = None,
         severity: str = "error", header: list[int] | None = None, **data: object,
     ) -> None:
-        if suppressed(code, node.lineno, self.suppressions, header):
+        if code != "CG013" and suppressed(code, node.lineno, self.suppressions, header):
             return
-        if code >= "CG005" and self.config.warn_only_performance:
+        if "CG005" <= code <= "CG012" and self.config.warn_only_performance:
             severity = "warning"
         loop_line = loop.line if loop is not None else None
         self.violations.append(Violation(
@@ -86,8 +90,15 @@ class ComplexityChecker(FlowVisitor):
 
     def on_explicit_repeat(self, node: ast.AST) -> None:
         limit = self.config.max_loop_depth
-        if limit > 0 and (depth := sum(not repeat.comprehension for repeat in self.repeats)) > limit:
+        warning_depth = self.config.warn_loop_depth
+        if limit <= 0 and warning_depth <= 0:
+            return
+        explicit = [repeat for repeat in self.repeats if not repeat.comprehension]
+        depth = len(explicit)
+        if 0 < limit < depth:
             self.report("CG001", node, "<loop>", depth=depth, limit=limit)
+        elif depth == warning_depth and self.reviewed_loops.get(node.lineno - 1) != node.col_offset:
+            self.report("CG013", node, "<loop>", explicit[0], "warning", depth=depth)
 
     def on_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         if max(self.config.max_complexity, self.config.max_branches, self.config.max_returns) <= 0:
@@ -325,7 +336,8 @@ def severity(kind: str) -> str:
 
 def check_source(source: str, config: Config | None = None, filename: str = "<string>") -> list[Violation]:
     """Проверить исходный код Python и вернуть отсортированные нарушения."""
-    suppressions = parse_suppressions(source)
+    effective_config = config or Config()
+    suppressions, reviewed = parse_comments(source, effective_config.warn_loop_depth > 0)
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError as exc:
@@ -333,7 +345,7 @@ def check_source(source: str, config: Config | None = None, filename: str = "<st
         if suppressed("CG000", line, suppressions):
             return []
         return [Violation("CG000", line, (exc.offset or 0) + 1, f"SyntaxError: {exc.msg}", "<syntax>")]
-    checker = ComplexityChecker(config or Config(), suppressions)
+    checker = ComplexityChecker(effective_config, suppressions, reviewed)
     if _REPETITION.search(source):
         checker.visit(tree)
     else:

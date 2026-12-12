@@ -827,3 +827,27 @@ def test_sql_query_dependency_survives_an_assignment() -> None:
             await session.execute(query)
     """, check_n_plus_one=True)
     assert [(v.code, v.line, v.loop_line) for v in violations] == [("CG012", 6, 4)]
+
+
+
+def test_warn_loop_depth_resets_for_nested_functions_and_separate_helpers() -> None:
+    source = dedent("""
+        async def caller(rows):
+            async for row in rows:
+                def deferred():
+                    for token in row.tokens:
+                        use(token)
+
+                helper(row)
+                while active(row):
+                    for value in (x for x in row.values):
+                        use(value)
+
+        def helper(row):
+            for token in row.tokens:
+                use(token)
+    """)
+    warnings = check_source(source, Config(warn_loop_depth=2))
+    assert [(v.code, v.line, v.severity) for v in warnings if v.code in {"CG001", "CG013"}] == [
+        ("CG013", 9, "warning"), ("CG001", 10, "error"),
+    ]

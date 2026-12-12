@@ -95,6 +95,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Максимальная глубина циклов for/async for (по умолчанию: 2).",
     )
     parser.add_argument(
+        "--warn-loop-depth",
+        type=int,
+        default=None,
+        help="Предупреждать при указанной глубине явных циклов (0 отключает CG013).",
+    )
+    parser.add_argument(
         "--max-complexity",
         type=int,
         default=None,
@@ -290,6 +296,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     config = get_config(
         config_file=args.config,
         max_loop_depth=args.max_loop_depth,
+        warn_loop_depth=args.warn_loop_depth,
         max_complexity=args.max_complexity,
         max_branches=args.max_branches,
         max_returns=args.max_returns,
