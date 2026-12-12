@@ -88,6 +88,7 @@ class Violation:
     severity: str = "error"
     depth: int | None = None
     call_chain: tuple[str, ...] = ()
+    reason: str | None = None
 
     def format(self, file_path: str | Path) -> str:
         prefix = "warning: " if self.severity == "warning" else ""
@@ -156,7 +157,11 @@ def message(lang: str, code: str, loop_line: int | None = None, **data: object) 
         lang = "en"
     if (advice := data.get("advice")) is not None:
         data["advice"] = _ADVICE[lang][advice]
-    text = _MESSAGES[lang][code].format(**data)
+    if code == "CG014" and data.get("proven"):
+        template = "Подтверждена вложенность {depth}. {chain}" if lang == "ru" else "Confirmed loop nesting depth {depth}. {chain}"
+    else:
+        template = _MESSAGES[lang][code]
+    text = template.format(**data)
     if loop_line is not None:
         return f"{text}. {_LOOP_LOCATION[lang].format(line=loop_line)}"
     return text

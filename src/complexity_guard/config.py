@@ -35,6 +35,8 @@ _BOOL_FIELDS = (
     "check_string_concat",
     "check_n_plus_one",
     "warn_only_performance",
+    "block_call_depth",
+    "block_combined_complexity",
 )
 _BOOL_MAP = {"true": True, "false": False}
 
@@ -61,6 +63,8 @@ class Config:
     warn_loop_depth: int = 0
     call_loops: str = "off"
     max_combined_complexity: int = 0
+    block_call_depth: bool = False
+    block_combined_complexity: bool = False
 
     def apply_strict_mode(self) -> None:
         """Примени строгие лимиты при включении строгого режима."""
@@ -194,7 +198,7 @@ def _apply_dict_overrides(cfg: Config, data: dict[str, Any]) -> None:
     _apply_bool_overrides(cfg, data)
     if data.get("fail_on") in ("error", "warning"):
         cfg.fail_on = data["fail_on"]
-    if data.get("call_loops") in ("off", "file", "project"):
+    if data.get("call_loops") in ("off", "file", "project", "staged"):
         cfg.call_loops = data["call_loops"]
     if "lang" in data:
         cfg.lang = str(data["lang"]).lower()
@@ -228,6 +232,8 @@ def get_config(
     warn_loop_depth: int | None = None,
     call_loops: str | None = None,
     max_combined_complexity: int | None = None,
+    block_call_depth: bool | None = None,
+    block_combined_complexity: bool | None = None,
 ) -> Config:
     """Собери итоговую конфигурацию с приоритетом CLI-флагов над pyproject.toml."""
     toml_path = config_file or find_pyproject_toml()
@@ -240,6 +246,8 @@ def get_config(
         "warn_loop_depth": warn_loop_depth,
         "max_complexity": max_complexity,
         "max_combined_complexity": max_combined_complexity,
+        "block_call_depth": block_call_depth,
+        "block_combined_complexity": block_combined_complexity,
         "call_loops": call_loops,
         "max_branches": max_branches,
         "max_returns": max_returns,

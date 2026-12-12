@@ -10,6 +10,7 @@ from ._diagnostics import Violation, display, message, parse_comments, suppresse
 from ._facts import COMPREHENSIONS, FUNCTIONS, GROWTH, SMALL, child_collection_root, loaded_names, simple_path, target_names
 from ._flow import FlowVisitor, Repeat
 from ._metrics import Function, function_metrics
+from ._sql_reads import SqlFacts
 from ._values import reference
 from .config import Config
 
@@ -33,6 +34,7 @@ class ComplexityChecker(FlowVisitor):
     ) -> None:
         super().__init__(track_iterations=config.check_n_plus_one)
         self.config = config
+        self.sql = SqlFacts() if config.check_n_plus_one else None
         self.suppressions = suppressions
         self.reviewed_loops = reviewed_loops or {}
         self.violations: list[Violation] = []
@@ -145,6 +147,8 @@ class ComplexityChecker(FlowVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
+        if self.sql is not None:
+            self.sql.visit_call(self, node)
         if self.repeats:
             if isinstance(node.func, ast.Attribute):
                 self.check_method_call(node)
@@ -166,8 +170,6 @@ class ComplexityChecker(FlowVisitor):
         fact = self.fact(owner)
         if func.attr == "sort" and fact.kind == "list" and not node.args:
             self.check_sort(node, owner, in_place=True)
-            return
-        if self.config.check_n_plus_one and self.check_query(node, owner, fact.kind):
             return
         if not self.config.check_quadratic_methods or fact.kind not in _SEQUENCE or is_small(fact.size):
             return
@@ -269,29 +271,6 @@ class ComplexityChecker(FlowVisitor):
             label = display(node)
             self.report("CG011", node, label, loop, "warning", target=label)
 
-    def check_query(self, node: ast.Call, owner: ast.AST, kind: str) -> bool:
-        if node.func.attr not in {"execute", "scalar", "scalars", "get"}:
-            return False
-        uow_session = (
-            isinstance(owner, ast.Attribute) and owner.attr == "session" and
-            (isinstance(owner.value, ast.Name) and owner.value.id == "uow" or
-             isinstance(owner.value, ast.Attribute) and owner.value.attr == "uow")
-        )
-        if kind != "session" and not uow_session:
-            return False
-        args = [*node.args, *(kw.value for kw in node.keywords)]
-        names = set().union(*(loaded_names(arg) for arg in args))
-        iterations = frozenset().union(
-            *(self.facts[name].iterations for name in names if name in self.facts)
-        )
-        loop = next((repeat for repeat in self.repeats if not repeat.small and (
-            repeat.node in iterations or isinstance(repeat.node, ast.While) and repeat.changes & names
-        )), None)
-        if loop is None:
-            return False
-        label = display(node.func)
-        self.report("CG012", node, label, loop, "warning", target=label)
-        return True
 
 
 def stable_source_names(node: ast.AST) -> set[str] | None:
@@ -332,15 +311,21 @@ def _inspect(source: str, config: Config, filename: Path) -> tuple[list[Violatio
             return [], None
         return [Violation("CG000", line, (exc.offset or 0) + 1, f"SyntaxError: {exc.msg}", "<syntax>")], None
     checker = ComplexityChecker(config, suppressions, reviewed)
-    if _REPETITION.search(source):
+    if config.check_n_plus_one or _REPETITION.search(source):
         checker.visit(tree)
     else:
         for node in ast.walk(tree):
             if isinstance(node, FUNCTIONS):
                 checker.on_function(node)
     module = None
-    if config.call_loops != "off" or config.max_combined_complexity > 0:
-        module = Module(Index(filename, tree, config.max_combined_complexity > 0, "asyncio" in source), reviewed_calls)
+    if config.call_loops != "off" or config.max_combined_complexity > 0 or checker.sql is not None:
+        module = Module(
+            Index(
+                filename, tree, config.max_combined_complexity > 0, "asyncio" in source,
+                checker.sql.repositories if checker.sql is not None else None,
+            ),
+            reviewed_calls, checker.sql, suppressions,
+        )
     return checker.violations, module
 
 

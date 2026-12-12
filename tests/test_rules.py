@@ -784,7 +784,9 @@ def test_sorted_invariant_input_warns_including_in_comprehensions() -> None:
 def test_async_session_heuristic_is_opt_in_and_requires_item_dependency() -> None:
     source = """
     from sqlalchemy.ext.asyncio import AsyncSession as DbSession
-    async def lookup(keys, session: "DbSession", uow, cache, func):
+    from sqlalchemy import select
+    from app.db import UnitOfWork
+    async def lookup(keys, session: "DbSession", uow: UnitOfWork, cache, func):
         async for record_id, row in keys:
             a = await session.get(Row, record_id)
             b = await uow.session.scalar(select(Row).where(Row.group == row.group))
@@ -794,7 +796,7 @@ def test_async_session_heuristic_is_opt_in_and_requires_item_dependency() -> Non
     """
     assert not algorithmic(source)
     assert [(v.code, v.line, v.loop_line, v.severity) for v in algorithmic(source, check_n_plus_one=True)] == [
-        ("CG012", 5, 4, "warning"), ("CG012", 6, 4, "warning"),
+        ("CG012", 7, 6, "warning"), ("CG012", 8, 6, "warning"),
     ]
 
 
@@ -819,6 +821,7 @@ def test_sort_of_lookup_result_bound_in_filter_is_not_invariant() -> None:
 def test_sql_query_dependency_survives_an_assignment() -> None:
     violations = algorithmic("""
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy import select
     async def lookup(keys, session: AsyncSession):
         for key in keys:
             query = select(User).where(User.id == key)
@@ -826,7 +829,7 @@ def test_sql_query_dependency_survives_an_assignment() -> None:
             query = select(User)
             await session.execute(query)
     """, check_n_plus_one=True)
-    assert [(v.code, v.line, v.loop_line) for v in violations] == [("CG012", 6, 4)]
+    assert [(v.code, v.line, v.loop_line) for v in violations] == [("CG012", 7, 5)]
 
 
 
@@ -1154,3 +1157,183 @@ def test_dynamic_method_writes_and_comprehension_walrus_do_not_guess_loop_target
             for group in selected:
                 lookup(group)
     """, call_loops="file", warn_loop_depth=2)
+
+
+
+def test_call_depth_conservatively_separates_services_alternatives_and_scheduling() -> None:
+    results = call_rules("""
+        from asyncio import create_task
+        async def nested(rows):
+            for row in rows:
+                for cell in row:
+                    use(cell)
+        async def server(rows, enabled):
+            while True:
+                await nested(rows)
+            for batch in rows:
+                create_task(nested(batch))
+                if enabled:
+                    await nested(batch)
+            for batch in rows:
+                while True:
+                    await nested(batch)
+        def transit(rows):
+            for row in rows:
+                recursive(row)
+        def recursive(rows):
+            for row in rows:
+                for cell in row:
+                    transit(cell)
+    """, call_loops="file", block_call_depth=True)
+    by_line = {v.line: (v.depth, v.severity) for v in results}
+    assert by_line == {
+        9: (3, "warning"), 11: (3, "warning"), 13: (3, "warning"),
+        16: (3, "error"), 19: (3, "warning"), 23: (3, "warning"),
+    }
+
+
+def test_three_nested_definitions_have_no_cost_until_they_branch() -> None:
+    from complexity_guard._metrics import function_metrics
+    import ast
+
+    source = dedent("""
+        def outer(flag):
+            def first():
+                def second():
+                    def third():
+                        return 1
+                    return third()
+                return second()
+            return first()
+    """)
+    functions = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.FunctionDef)]
+    assert [(node.name, function_metrics(node)[0]) for node in functions] == [
+        ("outer", 1), ("first", 1), ("second", 1), ("third", 1),
+    ]
+    baseline = Config(max_complexity=1, max_combined_complexity=1, block_combined_complexity=True)
+    assert not check_source(source, baseline)
+
+    with_branches = (
+        source.replace("return 1", "return 1 if flag else 0")
+        .replace("return third()", "return third() if flag else 0")
+        .replace("return second()", "return second() if flag else 0")
+    )
+    findings = check_source(with_branches, baseline)
+    assert [(v.code, v.symbol) for v in findings if v.code == "CG002"] == [
+        ("CG002", "first"), ("CG002", "second"), ("CG002", "third"),
+    ]
+    outer = next(v for v in findings if v.code == "CG015" and v.symbol == "outer")
+    assert outer.severity == "error"
+    assert "combined complexity 4" in outer.message
+
+
+def test_sqlalchemy_reads_follow_factories_self_and_argument_substitution() -> None:
+    violations = algorithmic("""
+        from sqlalchemy import select as read, insert, text
+        from sqlalchemy.ext.asyncio import AsyncSession as Db, async_sessionmaker as Factory
+        from sqlalchemy.orm import sessionmaker
+
+        class Repo:
+            def __init__(self, session: Db):
+                self._session = session
+            async def scan(self, key):
+                stmt = read(User).join(Group).where(User.id == key).options(option)
+                return await self._session.stream_scalars(stmt)
+
+        async def read_one(key, client: Db):
+            return await client.get_one(User, key)
+        async def intermediate(value, *, client: Db):
+            return await read_one(client=client, key=value)
+        async def owner(keys, groups, arbitrary):
+            factory = Factory(engine)
+            async with factory() as conn:
+                alias = conn
+                for item in keys:
+                    await intermediate(item.id, client=alias)
+                    conn.get(User, item.id)
+                    await conn.execute(insert(User).values(id=item.id))
+                    await conn.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": item.id})
+                    await arbitrary.execute(read(User).where(User.id == item.id))
+                    await conn.execute(read(User), {"id": item.id})
+                    await conn.refresh(item)
+            sync = sessionmaker(engine)()
+            for item in keys:
+                sync.scalar(read(User).where(User.id == item.id))
+    """, check_n_plus_one=True)
+    reads = [v for v in violations if v.code == "CG012"]
+    assert [v.symbol for v in reads] == ["client.get_one", "conn.execute", "conn.refresh", "sync.scalar"]
+    assert reads[0].call_chain[1:3] == ("intermediate()", "read_one()")
+    assert all(v.severity == "warning" and v.reason == "argument-depends-on-loop-item" for v in reads)
+
+
+def test_sqlalchemy_batched_and_fixed_small_iterables_are_exempt() -> None:
+    diagnostics = algorithmic("""
+        from itertools import batched as chunks
+        from sqlalchemy import select
+        from sqlalchemy.orm import Session
+        def loads(rows, session: Session):
+            for batch in chunks(rows, 50):
+                session.execute(select(User).where(User.id.in_(batch)))
+                for row in batch:
+                    session.get(User, row.id)
+            for i in range(8):
+                session.get(User, i)
+    """, check_n_plus_one=True)
+    assert [(v.symbol, v.loop_line) for v in diagnostics if v.code == "CG012"] == [("session.get", 8)]
+
+
+
+
+def test_sqlalchemy_repo_session_requires_typed_unit_of_work_and_repository() -> None:
+    violations = algorithmic("""
+        from app.core.db import UnitOfWork
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        class Repo:
+            def __init__(self, session: AsyncSession):
+                self._session = session
+            async def find(self, key):
+                return await self._session.get(User, key)
+
+        async def caller(keys, uow: UnitOfWork, unknown):
+            repo = uow.get_repo(Repo)
+            for key in keys:
+                await repo.find(key)
+                await uow.get_repo(Repo).find(key)
+                await unknown.get_repo(Repo).find(key)
+    """, check_n_plus_one=True)
+    reads = [v for v in violations if v.code == "CG012"]
+    assert [(v.line, v.symbol) for v in reads] == [(14, "self._session.get"), (15, "self._session.get")]
+    assert all(v.call_chain[1] == "find()" for v in reads)
+
+
+def test_sqlalchemy_does_not_count_fixed_queries_redis_or_finite_branches() -> None:
+    diagnostics = algorithmic("""
+        from sqlalchemy import select, func
+        from sqlalchemy.orm import Session
+        from redis import Redis
+        MAPPINGS = {1: "a", 2: "b"}
+
+        def run(rows, session: Session, redis: Redis, flag):
+            for row in rows:
+                fixed = select(User).where(User.id == 1)
+                session.execute(fixed)
+                redis.get(row.id)
+                MAPPINGS.get(row.id)
+                session.execute(select(func.pg_advisory_xact_lock(row.id)))
+                session.execute(select(User).where(User.id == row.id))
+            channels = ("one", "two") if flag else ("two", "one")
+            for channel in channels:
+                session.get(User, channel)
+            for key, value in MAPPINGS.items():
+                session.get(User, key)
+            remaining = 20
+            while remaining:
+                constant = select(User).where(User.id == 1)
+                session.execute(constant)
+                remaining -= 1
+                session.get(User, remaining)
+    """, check_n_plus_one=True)
+    assert [(v.symbol, v.line) for v in diagnostics if v.code == "CG012"] == [
+        ("session.execute", 14), ("session.get", 25),
+    ]

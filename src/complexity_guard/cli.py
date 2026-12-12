@@ -9,6 +9,7 @@ from typing import Sequence
 
 from . import __version__
 from .checker import Violation, check_files
+from ._staged import check_staged
 from .config import Config, get_config
 
 
@@ -107,12 +108,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Максимальная цикломатическая сложность функции (по умолчанию: 5, strict: 3).",
     )
     parser.add_argument(
-        "--call-loops", choices=("off", "file", "project"), default=None,
+        "--call-loops", choices=("off", "file", "project", "staged"), default=None,
         help="Учитывать циклы вызываемых функций в файле или переданных файлах проекта (CG014).",
+    )
+    parser.add_argument(
+        "--block-call-depth", action=argparse.BooleanOptionalAction, default=None,
+        help="Блокировать подтверждённое превышение глубины циклов через вызовы (CG014).",
     )
     parser.add_argument(
         "--max-combined-complexity", type=int, default=None,
         help="Лимит сложности функции и вызываемых вложенных функций (CG015, 0 отключает).",
+    )
+    parser.add_argument(
+        "--block-combined-complexity", action=argparse.BooleanOptionalAction, default=None,
+        help="Блокировать превышение лимита суммарной сложности (CG015).",
     )
     parser.add_argument(
         "--max-branches",
@@ -222,7 +231,9 @@ def _output_json(violations: list[tuple[Path, Violation]]) -> None:
             "symbol": v.symbol,
             "severity": v.severity,
             "loop_line": v.loop_line,
-            **({"depth": v.depth, "call_chain": v.call_chain} if v.depth is not None else {}),
+            **({"depth": v.depth} if v.depth is not None else {}),
+            **({"call_chain": v.call_chain} if v.call_chain else {}),
+            **({"reason": v.reason} if v.reason is not None else {}),
         }
         for p, v in violations
     ]
@@ -300,6 +311,8 @@ def run(argv: Sequence[str] | None = None) -> int:
         max_complexity=args.max_complexity,
         max_combined_complexity=args.max_combined_complexity,
         call_loops=args.call_loops,
+        block_call_depth=args.block_call_depth,
+        block_combined_complexity=args.block_combined_complexity,
         max_branches=args.max_branches,
         max_returns=args.max_returns,
         check_linear_in_loop=args.check_linear_in_loop,
@@ -314,9 +327,24 @@ def run(argv: Sequence[str] | None = None) -> int:
         warn_only_performance=args.warn_only_performance,
     )
 
-    files = collect_python_files(args.paths, config)
-    violations = check_files(files, config)
-    _output_results(args.format, violations, len(files), args.quiet, config.lang)
+    if config.call_loops == "staged":
+        auto = args.paths == ["."]
+        cwd = Path.cwd()
+        files = [] if auto else [
+            path for value in args.paths if (path := Path(value)).is_file()
+            and _collect_file_if_valid(path, cwd, config.exclude)
+        ]
+
+        def excluded(path: Path) -> bool:
+            relative = path.as_posix()
+            parts = set(path.parts)
+            return any(_pattern_matches(pattern, relative, parts, path.name) for pattern in config.exclude)
+
+        violations = check_staged(files, config, excluded, auto=auto)
+    else:
+        files = collect_python_files(args.paths, config)
+        violations = check_files(files, config)
+    _output_results(args.format, violations, len(files), args.quiet or config.call_loops == "staged", config.lang)
     return int(any(v.severity == "error" or config.fail_on == "warning" for _, v in violations))
 
 

@@ -192,7 +192,8 @@ def test_warning_output_and_fail_threshold(tmp_path, capsys) -> None:
 def test_cli_overrides_toml_and_can_demote_performance_errors(tmp_path, capsys) -> None:
     file = tmp_path / "db.py"
     file.write_text(
-        "async def lookup(ids: list, rows, uow):\n"
+        "from app.db import UnitOfWork\n"
+        "async def lookup(ids: list, rows, uow: UnitOfWork):\n"
         "    for row in rows:\n"
         "        print(row.id in ids)\n"
         "        await uow.session.get(User, row.id)\n",
@@ -281,3 +282,81 @@ def test_project_mode_links_only_supplied_module_paths_and_formats_call_chain(tm
         ("CG014", 6, 2, ["Loop demo/orders.py:4", "lookup()", "Loop demo/users.py:3"]),
     ]
     assert run(args + ["--fail-on=warning", "demo"]) == 1
+
+
+
+def test_confirmed_call_depth_blocks_with_review_and_warn_only_performance(tmp_path, capsys) -> None:
+    file = tmp_path / "source.py"
+    file.write_text(
+        "async def lookup(rows):\n"
+        "    for row in rows:\n"
+        "        for cell in row:\n"
+        "            use(cell)\n"
+        "async def run(groups):\n"
+        "    for group in groups:\n"
+        "        # complexity-guard: reviewed-call lookup depth=3 - rows contain bounded groups\n"
+        "        await lookup(group)\n",
+        encoding="utf-8",
+    )
+    args = ["--call-loops=file", "--warn-only-performance", "--format=json", str(file)]
+    assert run(args) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert run(args + ["--block-call-depth"]) == 1
+    findings = json.loads(capsys.readouterr().out)
+    assert [(v["code"], v["depth"], v["severity"], v["line"]) for v in findings] == [
+        ("CG014", 3, "error", 8),
+    ]
+
+
+def test_staged_checks_changed_functions_and_imports_not_old_debt(tmp_path, monkeypatch, capsys) -> None:
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    git("init")
+    callee = tmp_path / "worker.py"
+    callee.write_text(
+        "def nested(rows):\n    for row in rows:\n        for cell in row:\n            use(cell)\n"
+        "\ndef unrelated():\n    return 0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "alternate.py").write_text(
+        "def nested(rows):\n    for row in rows:\n        for cell in row:\n            use(cell)\n",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "from worker import nested as collect\n"
+        "def process(groups):\n    for group in groups:\n        collect(group)\n",
+        encoding="utf-8",
+    )
+    git("add", ".")
+    git("-c", "user.name=Tests", "-c", "user.email=tests@example.invalid", "commit", "-m", "fixture")
+    args = ["--call-loops=staged", "--block-call-depth", "--format=json"]
+
+    original = callee.read_text(encoding="utf-8")
+    callee.write_text(original.replace("return 0", "return 1"), encoding="utf-8")
+    git("add", "worker.py")
+    assert run(args + ["worker.py"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+    callee.write_text(original.replace("use(cell)", "use_new(cell)"), encoding="utf-8")
+    git("add", "worker.py")
+    callee.write_text("def nested(rows):\n    pass\n", encoding="utf-8")
+    assert run(args + ["worker.py"]) == 1
+    graph = json.loads(capsys.readouterr().out)
+    assert [(Path(v["file"]).name, v["code"], v["severity"]) for v in graph] == [
+        ("caller.py", "CG014", "error"),
+    ]
+
+    caller.write_text(caller.read_text(encoding="utf-8").replace("from worker", "from alternate"), encoding="utf-8")
+    git("add", "caller.py")
+    assert run(args + ["caller.py"]) == 1
+    assert [(v["code"], v["line"]) for v in json.loads(capsys.readouterr().out)] == [("CG014", 4)]
+
+    untracked = tmp_path / "temporary.py"
+    untracked.write_text(original + "\nfor group in groups:\n    nested(group)\n", encoding="utf-8")
+    assert run(args + [str(untracked)]) == 1
+    assert [(v["code"], v["severity"]) for v in json.loads(capsys.readouterr().out)] == [("CG014", "error")]

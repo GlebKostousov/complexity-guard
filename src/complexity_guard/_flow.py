@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 
 from ._facts import SMALL, UNKNOWN, EffectIndex, Effects, Fact, join_facts, loaded_names, root_name, target_names
 from ._metrics import Function
-from ._values import annotation_kind, value_fact
+from ._values import annotation_kind, reference, value_fact
 
 
 @dataclass
@@ -19,6 +19,7 @@ class Repeat:
     comprehension: bool = False
     source: ast.AST | None = None
     parent: ast.AST | None = None
+    batched: bool = False
 
     @property
     def line(self) -> int:
@@ -31,6 +32,7 @@ class FlowVisitor(ast.NodeVisitor):
     def __init__(self, track_iterations: bool = False) -> None:
         self.index = EffectIndex()
         self.track_iterations = track_iterations
+        self.typed_fields: dict[ast.AST, dict[str, Fact]] = {}
         self.facts: dict[str, Fact] = {}
         self.repeats: list[Repeat] = []
 
@@ -47,12 +49,12 @@ class FlowVisitor(ast.NodeVisitor):
 
     def assigned_fact(self, node: ast.AST) -> Fact:
         fact = self.fact(node)
-        if not self.track_iterations or not self.repeats or isinstance(node, ast.Name):
+        if not self.track_iterations or isinstance(node, ast.Name):
             return fact
-        iterations = frozenset().union(
-            *(self.facts.get(name, UNKNOWN).iterations for name in loaded_names(node))
-        )
-        return replace(fact, iterations=iterations) if iterations else fact
+        used = [self.facts.get(name, UNKNOWN) for name in loaded_names(node)]
+        iterations = frozenset().union(*(value.iterations for value in used))
+        parameters = frozenset().union(*(value.parameters for value in used))
+        return replace(fact, iterations=iterations, parameters=parameters) if iterations or parameters else fact
 
     def bind(self, target: ast.AST, fact: Fact = UNKNOWN, value: ast.AST | None = None) -> None:
         if isinstance(target, (ast.List, ast.Tuple)) and isinstance(value, (ast.List, ast.Tuple)):
@@ -65,9 +67,11 @@ class FlowVisitor(ast.NodeVisitor):
                 return
         names = target_names(target)
         if names:
-            self.facts.update(dict.fromkeys(names, fact if isinstance(target, ast.Name) else Fact(iterations=fact.iterations)))
+            self.facts.update(dict.fromkeys(names, fact if isinstance(target, ast.Name) else Fact(iterations=fact.iterations, parameters=fact.parameters)))
         else:
             self.visit(target)
+            if self.track_iterations and isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                self.facts[f"{target.value.id}.{target.attr}"] = fact
             if isinstance(target, ast.Subscript) and (
                 isinstance(target.slice, ast.Slice) or self.fact(target.value).kind == "dict"
             ):
@@ -108,7 +112,11 @@ class FlowVisitor(ast.NodeVisitor):
         elif fact.kind in {"str", "tuple"} and isinstance(node.op, (ast.Add, ast.Mult)):
             self.bind(node.target, Fact(fact.kind, origin=fact.origin))
         else:
-            self.bind(node.target)
+            combined = self.assigned_fact(node.value)
+            self.bind(node.target, Fact(
+                iterations=fact.iterations | combined.iterations,
+                parameters=fact.parameters | combined.parameters,
+            ))
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
@@ -183,7 +191,8 @@ class FlowVisitor(ast.NodeVisitor):
     def visit_withitem(self, node: ast.withitem) -> None:
         self.visit(node.context_expr)
         if node.optional_vars is not None:
-            self.bind(node.optional_vars)
+            context = self.fact(node.context_expr)
+            self.bind(node.optional_vars, context if context.kind in {"session", "async_session", "unit_of_work"} else UNKNOWN)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self.visit_block(node.decorator_list)
@@ -204,11 +213,13 @@ class FlowVisitor(ast.NodeVisitor):
         self.facts, self.repeats = facts.copy(), []
         self.facts.update(dict.fromkeys(effects.binds | effects.adds | effects.external, UNKNOWN))
         for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
-            self.facts[arg.arg] = Fact(annotation_kind(arg.annotation, facts), origin=arg)
+            parameters = frozenset({arg.arg}) if self.track_iterations else frozenset()
+            self.facts[arg.arg] = Fact(annotation_kind(arg.annotation, facts), origin=arg, parameters=parameters)
         if arguments.vararg is not None:
             self.facts[arguments.vararg.arg] = Fact("tuple", origin=arguments.vararg)
         if arguments.kwarg is not None:
             self.facts[arguments.kwarg.arg] = Fact("dict", origin=arguments.kwarg)
+        self.facts.update(self.typed_fields.get(node, {}))
         self.visit_block(body)
         self.facts, self.repeats = facts, repeats
 
@@ -216,9 +227,44 @@ class FlowVisitor(ast.NodeVisitor):
         self.visit_block([*node.decorator_list, *node.bases, *node.keywords])
         previous = self.facts
         self.facts = previous.copy()
+        if self.track_iterations:
+            self.learn_fields(node.body)
         self.visit_block(node.body)
         self.facts = previous
         self.facts[node.name] = UNKNOWN
+
+    def learn_fields(self, body: list[ast.stmt]) -> None:
+        methods = [stmt for stmt in body if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        constructor = next((method for method in methods if method.name == "__init__"), None)
+        if constructor is None:
+            return
+        args = [*constructor.args.posonlyargs, *constructor.args.args]
+        if not args:
+            return
+        receiver = args[0].arg
+        scope = self.facts | {
+            arg.arg: Fact(annotation_kind(arg.annotation, self.facts))
+            for arg in [*args, *constructor.args.kwonlyargs]
+        }
+        fields = {}
+        for stmt in constructor.body:
+            if isinstance(stmt, ast.Assign):
+                targets, kind = stmt.targets, value_fact(stmt.value, scope).kind
+            elif isinstance(stmt, ast.AnnAssign):
+                targets = [stmt.target]
+                kind = annotation_kind(stmt.annotation, scope) or value_fact(stmt.value, scope).kind
+            else:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == receiver:
+                    fields[target.attr] = kind
+        for method in methods:
+            positional = [*method.args.posonlyargs, *method.args.args]
+            if positional:
+                self.typed_fields[method] = {
+                    f"{positional[0].arg}.{name}": Fact(kind)
+                    for name, kind in fields.items() if kind in {"session", "async_session", "unit_of_work"}
+                }
 
     def aliases(self, names: set[str]) -> set[str]:
         if not names:
@@ -236,8 +282,10 @@ class FlowVisitor(ast.NodeVisitor):
             name for name in effects.adds - effects.binds
             if self.facts.get(name, UNKNOWN).kind == "str"
         }
-        size = self.fact(source).size if root_name(source) not in growth else None
-        repeat = Repeat(node, size is not None and size <= SMALL, targets, changes, self.aliases(effects.sorts), strings)
+        collection = source.func.value if isinstance(source, ast.Call) and isinstance(source.func, ast.Attribute) else source
+        size = self.fact(source).size if root_name(collection) not in growth else None
+        batched = isinstance(source, ast.Call) and reference(source.func, self.facts) == "itertools.batched"
+        repeat = Repeat(node, size is not None and size <= SMALL, targets, changes, self.aliases(effects.sorts), strings, batched=batched)
         self.facts = self.facts.copy()
         for name in growth & self.facts.keys() - effects.binds:
             self.facts[name] = replace(self.facts[name], size=None, integer=None)
@@ -257,7 +305,13 @@ class FlowVisitor(ast.NodeVisitor):
 
     def visit_While(self, node: ast.While) -> None:
         initial = self.facts
-        repeat = self.prepare_repeat(node, None, set(), self.index.blocks[node])
+        effects = self.index.blocks[node]
+        repeat = self.prepare_repeat(node, None, set(), effects)
+        if self.track_iterations:
+            for name in effects.arithmetic:
+                fact = initial.get(name, UNKNOWN)
+                if fact.kind in {"float", "int"}:
+                    self.facts[name] = replace(fact, integer=None, iterations=fact.iterations | {node})
         self.visit_explicit_repeat(repeat, [node.test, *node.body], initial, node.orelse)
 
     def iteration_fact(self, repeat: Repeat) -> Fact:

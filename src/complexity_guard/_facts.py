@@ -34,6 +34,7 @@ class Fact:
     integer: int | None = None
     reference: str = ""
     iterations: frozenset[ast.AST] = frozenset()
+    parameters: frozenset[str] = frozenset()
 
 
 UNKNOWN = Fact()
@@ -89,6 +90,7 @@ class Effects:
     mutates: set[str] = field(default_factory=set)
     sorts: set[str] = field(default_factory=set)
     adds: set[str] = field(default_factory=set)
+    arithmetic: set[str] = field(default_factory=set)
     external: set[str] = field(default_factory=set)
 
     def include(self, other: "Effects") -> None:
@@ -97,6 +99,7 @@ class Effects:
         self.mutates.update(other.mutates)
         self.sorts.update(other.sorts)
         self.adds.update(other.adds)
+        self.arithmetic.update(other.arithmetic)
         self.external.update(other.external)
 
 
@@ -146,6 +149,8 @@ class EffectIndex(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if isinstance(node.target, ast.Name) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv)):
+            self.current.arithmetic.add(node.target.id)
         if isinstance(node.op, (ast.Add, ast.Mult)) and isinstance(node.target, ast.Name):
             self.current.adds.add(node.target.id)
             self.visit(node.value)
@@ -240,9 +245,12 @@ def join_facts(paths: list[dict[str, Fact]]) -> dict[str, Fact]:
         first = facts[0]
         if all(fact == first for fact in facts):
             merged[name] = first
-        elif first.kind and all(fact.kind == first.kind for fact in facts):
-            size = first.size if all(fact.size == first.size for fact in facts) else None
-            merged[name] = Fact(first.kind, size, iterations=frozenset.intersection(*(f.iterations for f in facts)))
         else:
-            merged[name] = UNKNOWN
+            kind = first.kind if all(fact.kind == first.kind for fact in facts) else ""
+            size = first.size if kind and all(fact.size == first.size for fact in facts) else None
+            merged[name] = Fact(
+                kind, size,
+                iterations=frozenset.intersection(*(f.iterations for f in facts)),
+                parameters=frozenset.intersection(*(f.parameters for f in facts)),
+            )
     return merged

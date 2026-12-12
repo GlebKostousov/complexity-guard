@@ -1,13 +1,14 @@
 """Связывание объявлений и проверки сложности по цепочкам вызовов."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 from typing import Iterator
 
-from ._call_index import AWAIT, CONSUME, Alias, Binding, Callable, Callsite, Imported, Index, Name, Receiver, Scope, TaskGroup
-from ._diagnostics import Violation, message
+from ._call_index import AWAIT, CONSUME, Alias, Binding, Callable, Callsite, Imported, Index, Name, Receiver, Repository, Scope, TaskGroup
+from ._diagnostics import Violation, message, suppressed
+from ._sql_reads import SqlFacts, sql_violations
 from .config import Config
 
 
@@ -15,12 +16,23 @@ from .config import Config
 class Module:
     index: Index
     reviews: dict[int, tuple[int, str, int]]
+    sql: SqlFacts | None = None
+    suppressions: dict[int, set[str]] | None = None
 
 
 @dataclass(frozen=True)
 class Target:
     value: Callable | Scope
     stored: bool = False
+    certain: bool = True
+    bound_receiver: bool = False
+    imports: tuple[tuple[Path, int], ...] = ()
+
+
+def bind_receiver(target: Target | None) -> Target | None:
+    if target is None or not isinstance(target.value, Callable) or target.value.staticmethod:
+        return target
+    return replace(target, bound_receiver=True)
 
 
 def binding(scope: Scope, name: str) -> tuple[Scope, Binding] | None:
@@ -73,24 +85,30 @@ class Resolver:
             if parts:
                 self.names[parts] = None if parts in self.names else scope
 
-    def call(self, site: Callsite) -> Callable | None:
+    def call(self, site: Callsite) -> "Edge | None":
         use = site.use
         if site.guards and any(binding(scope, name) is not None for scope, name in site.guards):
             use = 0
-        if site.scheduled is not None and self.is_scheduled(site):
+        scheduled = site.scheduled is not None and self.is_scheduled(site)
+        if scheduled:
             use = AWAIT
-        target = (
-            Target(site.target) if isinstance(site.target, Callable)
-            else self.resolve(site.scope, site.target, visible_until=site.line)
-        )
+        if isinstance(site.target, Callable):
+            target = Target(site.target)
+        elif isinstance(site.target, Repository):
+            target = self.resolve(site.scope, site.target.target, visible_until=site.line)
+            if target is not None:
+                target = bind_receiver(target)
+        else:
+            target = self.resolve(site.scope, site.target, visible_until=site.line)
         if target is None or not isinstance(target.value, Callable) or target.stored != site.from_object:
             return None
         fn = target.value
-        if fn.generator:
-            return fn if use == CONSUME else None
-        if fn.asynchronous:
-            return fn if use == AWAIT else None
-        return fn if not target.stored else None
+        if fn.generator and use != CONSUME or fn.asynchronous and not fn.generator and use != AWAIT:
+            return None
+        if not (fn.generator or fn.asynchronous) and target.stored:
+            return None
+        synchronous = not scheduled and (not fn.asynchronous or site.use == AWAIT or fn.generator and use == CONSUME)
+        return Edge(site, fn, synchronous and target.certain and site.certain, target.bound_receiver, target.imports)
 
     def is_scheduled(self, site: Callsite) -> bool:
         if ("asyncio",) in self.names:
@@ -153,25 +171,38 @@ class Resolver:
         if key in seen:
             return None
         seen.add(key)
+        resolved = self.resolve_value(owner, item, path, tuple(rest), seen)
+        return replace(resolved, certain=False) if resolved is not None and not item.certain else resolved
+
+    def resolve_value(self, owner: Scope, item: Binding, path: Name, tail: Name, seen: set[tuple[Scope, str]]) -> Target | None:
         value = item.value
-        tail = tuple(rest)
         if isinstance(value, Imported):
-            return self.imported(owner, value, tail, seen) if self.imports else None
+            target = self.imported(owner, value, tail, seen) if self.imports else None
+            return replace(target, imports=(*target.imports, (owner.filename, item.line))) if target is not None else None
         if isinstance(value, Alias):
             target = self.resolve(owner, (*value.target, *tail), seen, item.line)
             if value.object_call and target is not None:
-                return Target(target.value, stored=True) if not tail else None
+                return replace(target, stored=True) if not tail else None
             return target
+        if isinstance(value, Repository):
+            if not tail or path in owner.mutated_members:
+                return None
+            resolved = self.resolve(owner, (*value.target, *tail), seen, item.line)
+            return bind_receiver(resolved)
         if isinstance(value, Receiver):
             if not tail or path in owner.mutated_members:
                 return None
-            return self.resolve(value.members, tail, seen, members=True)
+            resolved = self.resolve(value.members, tail, seen, members=True)
+            return bind_receiver(resolved)
         if isinstance(value, Scope):
             if not tail:
                 return Target(value)
             if path in owner.mutated_members:
                 return None
-            return self.resolve(value, tail, seen, members=True)
+            resolved = self.resolve(value, tail, seen, members=True)
+            if resolved is not None and isinstance(resolved.value, Callable) and resolved.value.classmethod:
+                return replace(resolved, bound_receiver=True)
+            return resolved
         if isinstance(value, Callable) and not tail:
             return Target(value)
         return None
@@ -194,7 +225,15 @@ class Resolver:
         return None
 
 
-Edge = tuple[Callsite, Callable]
+@dataclass(frozen=True)
+class Edge:
+    site: Callsite
+    target: Callable
+    certain: bool
+    bound_receiver: bool
+    imports: tuple[tuple[Path, int], ...] = ()
+
+
 Graph = dict[Callable, list[Edge]]
 
 
@@ -203,11 +242,18 @@ class Peak:
     depth: int
     current: Callable
     tail: "Peak | None" = None
+    edge: Edge | None = None
 
     def functions(self) -> Iterator[Callable]:
         path = self
         while path is not None:
             yield path.current
+            path = path.tail
+
+    def edges(self) -> Iterator[Edge]:
+        path = self
+        while path is not None and path.edge is not None:
+            yield path.edge
             path = path.tail
 
 
@@ -222,12 +268,13 @@ class Search:
 class Peaks:
     """Сохранить глубину ациклических хвостов и оборвать повтор узла в пути."""
 
-    def __init__(self, graph: Graph) -> None:
+    def __init__(self, graph: Graph, confirmed: bool = False) -> None:
         self.graph = graph
+        self.confirmed = confirmed
         self.cache: dict[Callable, Peak] = {}
 
     def start(self, fn: Callable) -> Search:
-        return Search(fn, iter(self.graph[fn]), Peak(fn.loop_depth, fn))
+        return Search(fn, iter(self.graph[fn]), Peak(fn.confirmed_depth if self.confirmed else fn.loop_depth, fn))
 
     def deepest(self, caller: Callable, target: Callable) -> Peak:
         if target is caller:
@@ -240,7 +287,7 @@ class Peaks:
             incoming, step = stack[-1]
             item = next(step.edges, None)
             if item is not None:
-                edge, child = item
+                edge, child = item, item.target
                 if child in active:
                     step.blocked = True
                 elif child in self.cache:
@@ -260,14 +307,19 @@ class Peaks:
             self.extend(parent, incoming, step.peak)
         raise AssertionError("Search starts with a target")
 
-    @staticmethod
-    def extend(parent: Search, edge: Callsite, child: Peak) -> None:
-        if child.depth and (depth := edge.depth + child.depth) > parent.peak.depth:
-            parent.peak = Peak(depth, parent.current, child)
+    def extend(self, parent: Search, edge: Edge, child: Peak) -> None:
+        here = edge.site.confirmed_depth if self.confirmed else edge.site.depth
+        if child.depth and (depth := here + child.depth) > parent.peak.depth:
+            parent.peak = Peak(depth, parent.current, child, edge)
 
 
-def graph_violations(modules: list[Module], config: Config) -> list[tuple[Path, Violation]]:
-    resolver = Resolver(modules, imports=config.call_loops == "project")
+Changes = dict[Path, list[tuple[int, int]] | None]
+
+
+def graph_violations(
+    modules: list[Module], config: Config, changes: Changes | None = None,
+) -> list[tuple[Path, Violation]]:
+    resolver = Resolver(modules, imports=config.call_loops in {"project", "staged"})
     functions = [fn for module in modules for fn in module.index.functions]
     for fn in functions:
         for path in fn.scope.mutated_members:
@@ -275,63 +327,164 @@ def graph_violations(modules: list[Module], config: Config) -> list[tuple[Path, 
                 if isinstance(target.value, Scope):
                     target.value.bind(path[1])
     graph = {
-        fn: [(site, target) for site in fn.calls if (target := resolver.call(site)) is not None]
+        fn: [edge for site in fn.calls if (edge := resolver.call(site)) is not None]
         for fn in functions
     }
     peaks = Peaks(graph)
+    confirmed = None
+    if config.block_call_depth and config.call_loops != "off":
+        recursive = recursive_functions(graph)
+        confirmed = Peaks({
+            fn: [
+                edge for edge in edges if edge.certain and fn not in recursive and edge.target not in recursive
+            ] for fn, edges in graph.items()
+        }, confirmed=True)
     result = []
     for module in modules:
         for fn in module.index.functions:
             path = fn.scope.filename
             if config.call_loops != "off":
-                result.extend((path, v) for v in nested_calls(fn, graph, peaks, module.reviews, config))
-            if config.max_combined_complexity > 0 and fn.parent is not None:
+                result.extend((path, v) for v in nested_calls(fn, graph, peaks, confirmed, module.reviews, config, changes))
+            if config.max_combined_complexity > 0 and fn.parent is not None and (changes is None or path in changes):
                 violation = combined_complexity(fn, graph, config)
                 if violation is not None:
                     result.append((path, violation))
+    if config.check_n_plus_one:
+        hints = {module.index.root.scope.filename: module.sql for module in modules if module.sql is not None}
+        comments = {module.index.root.scope.filename: module.suppressions or {} for module in modules}
+
+        def changed(fn, site, origin, edges):
+            return changes is None or any(
+                unit.scope.filename in changes for unit in (fn, origin.function, *(edge.target for edge in edges))
+            )
+
+        result.extend(sql_violations(
+            graph, hints, config.lang, resolver.is_scheduled, changed,
+            lambda path, line: suppressed("CG012", line, comments[path]),
+        ))
     return result
 
 
 def nested_calls(
-    fn: Callable, graph: Graph, peaks: Peaks, reviews: dict[int, tuple[int, str, int]], config: Config,
+    fn: Callable, graph: Graph, peaks: Peaks, confirmed: Peaks | None,
+    reviews: dict[int, tuple[int, str, int]], config: Config, changes: Changes | None = None,
 ) -> Iterator[Violation]:
     maximum, warning = config.max_loop_depth, config.warn_loop_depth
     used_reviews = set()
-    for site, target in graph[fn]:
+    for edge in graph[fn]:
+        site, target = edge.site, edge.target
         if not site.depth:
             continue
+        severity = "warning"
+        loop_line = site.loop_line
         peak = peaks.deepest(fn, target)
         depth = site.depth + peak.depth
         if not peak.depth or not (0 < maximum < depth or 0 < warning <= depth):
+            continue
+        if confirmed is not None and site.confirmed_depth and edge in confirmed.graph[fn] and maximum > 0:
+            proven = confirmed.deepest(fn, target)
+            if (
+                proven.depth and site.confirmed_depth + proven.depth > maximum
+                and path_changed(fn, edge, proven, changes)
+            ):
+                severity = "error"
+                loop_line = site.confirmed_loop_line
+                peak, depth = proven, site.confirmed_depth + proven.depth
+        if severity == "warning" and not path_changed(fn, edge, peak, changes):
             continue
         # The spelling at the call site stays stable when an imported function is renamed.
         name = ".".join(site.target) if isinstance(site.target, tuple) else target.name
         review = reviews.get(site.line - 1)
         if (
-            review is not None and site.line not in used_reviews
+            severity == "warning" and review is not None and site.line not in used_reviews
             and review[0] <= site.column and review[1] == name and review[2] >= depth
         ):
             used_reviews.add(site.line)
             continue
-        chain = describe_chain(fn, site, list(peak.functions()), config.lang)
+        path = list(peak.functions())
+        chain = describe_chain(fn, loop_line, path, config.lang, proven=severity == "error")
         yield Violation(
             "CG014", site.line, site.column + 1,
-            message(config.lang, "CG014", depth=depth, chain=" → ".join(chain)),
-            name, site.loop_line, "warning", depth, tuple(chain),
+            message(config.lang, "CG014", depth=depth, chain=" → ".join(chain), proven=severity == "error"),
+            name, loop_line, severity, depth, tuple(chain),
         )
 
 
-def describe_chain(caller: Callable, site: Callsite, path: list[Callable], lang: str) -> list[str]:
+def path_changed(caller: Callable, first: Edge, peak: Peak, changes: Changes | None) -> bool:
+    if changes is None:
+        return True
+
+    def touches(path: Path, start: int, end: int) -> bool:
+        if path not in changes:
+            return False
+        ranges = changes[path]
+        return ranges is None or any(lo <= end and hi >= start for lo, hi in ranges)
+
+    for fn in (caller, *peak.functions()):
+        if fn.parent is not None and touches(fn.scope.filename, fn.line, fn.end_line):
+            return True
+    for edge in (first, *peak.edges()):
+        site = edge.site
+        if touches(site.scope.filename, site.line, site.line):
+            return True
+        if any(touches(path, line, line) for path, line in edge.imports):
+            return True
+    return False
+
+
+def describe_chain(caller: Callable, loop_line: int, path: list[Callable], lang: str, *, proven: bool) -> list[str]:
     word = "Цикл" if lang == "ru" else "Loop"
-    start = f"{word} {caller.scope.filename.as_posix()}:{site.loop_line}"
+    start = f"{word} {caller.scope.filename.as_posix()}:{loop_line}"
     last = path[-1]
-    end = f"{word} {last.scope.filename.as_posix()}:{last.loop_line}"
+    end = f"{word} {last.scope.filename.as_posix()}:{last.confirmed_loop_line if proven else last.loop_line}"
     return [start, *(f"{fn.name}()" for fn in path), end]
+
+
+def recursive_functions(graph: Graph) -> set[Callable]:
+    """Найти циклические компоненты без рекурсии самого анализатора."""
+    predecessors = {fn: [] for fn in graph}
+    for fn, edges in graph.items():
+        for edge in edges:
+            predecessors[edge.target].append(fn)
+    visited = set()
+    finished = []
+    for fn in graph:
+        if fn in visited:
+            continue
+        visited.add(fn)
+        stack = [(fn, iter(graph[fn]))]
+        while stack:
+            current, edges = stack[-1]
+            edge = next(edges, None)
+            if edge is None:
+                finished.append(current)
+                stack.pop()
+            elif edge.target not in visited:
+                visited.add(edge.target)
+                stack.append((edge.target, iter(graph[edge.target])))
+    visited.clear()
+    result = set()
+    for fn in reversed(finished):
+        if fn in visited:
+            continue
+        component = {fn}
+        stack = [fn]
+        visited.add(fn)
+        while stack:
+            current = stack.pop()
+            for parent in predecessors[current]:
+                if parent not in visited:
+                    visited.add(parent)
+                    component.add(parent)
+                    stack.append(parent)
+        if len(component) > 1 or fn in predecessors[fn]:
+            result.update(component)
+    return result
 
 
 def combined_complexity(fn: Callable, graph: Graph, config: Config) -> Violation | None:
     visited = {fn}
-    stack = [target for _, target in graph[fn] if within(target, fn)]
+    stack = [edge.target for edge in graph[fn] if within(edge.target, fn)]
     contributors = []
     while stack:
         target = stack.pop()
@@ -340,7 +493,7 @@ def combined_complexity(fn: Callable, graph: Graph, config: Config) -> Violation
         visited.add(target)
         if target.complexity > 1:
             contributors.append(target)
-        stack.extend(child for _, child in graph[target] if child not in visited and within(child, fn))
+        stack.extend(edge.target for edge in graph[target] if edge.target not in visited and within(edge.target, fn))
     combined = fn.complexity + sum(target.complexity - 1 for target in contributors)
     if not contributors or combined <= config.max_combined_complexity:
         return None
@@ -353,7 +506,7 @@ def combined_complexity(fn: Callable, graph: Graph, config: Config) -> Violation
         "CG015", fn.line, fn.column + 1,
         message(config.lang, "CG015", name=fn.name, local=fn.complexity, combined=combined,
                 limit=config.max_combined_complexity, contributions=", ".join(details)),
-        fn.name, severity="warning",
+        fn.name, severity="error" if config.block_combined_complexity else "warning",
     )
 
 
