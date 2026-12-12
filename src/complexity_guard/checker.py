@@ -4,37 +4,18 @@ import ast
 from pathlib import Path
 import re
 
+from ._call_analysis import Module, graph_violations
+from ._call_index import Index
 from ._diagnostics import Violation, display, message, parse_comments, suppressed
 from ._facts import COMPREHENSIONS, FUNCTIONS, GROWTH, SMALL, child_collection_root, loaded_names, simple_path, target_names
 from ._flow import FlowVisitor, Repeat
+from ._metrics import Function, function_metrics
 from ._values import reference
 from .config import Config
 
 
 _SEQUENCE = {"list", "tuple", "deque", "sequence"}
-_DECISIONS = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.match_case)
-_BRANCHES = (ast.If, ast.IfExp, ast.ExceptHandler, ast.match_case)
 _REPETITION = re.compile(r"\b(?:for|while)\b")
-
-
-def function_metrics(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, int, int]:
-    """Посчитать ветвления, сложность и возвраты одним обходом."""
-    complexity, branches, returns = 1, 0, 0
-    stack = list(ast.iter_child_nodes(node))
-    while stack:
-        child = stack.pop()
-        if isinstance(child, FUNCTIONS):
-            continue
-        if isinstance(child, _DECISIONS):
-            complexity += 1
-        elif isinstance(child, ast.BoolOp):
-            complexity += len(child.values) - 1
-        elif isinstance(child, COMPREHENSIONS):
-            complexity += sum(1 + len(gen.ifs) for gen in child.generators)
-        branches += isinstance(child, _BRANCHES)
-        returns += isinstance(child, ast.Return)
-        stack.extend(ast.iter_child_nodes(child))
-    return complexity, branches, returns
 
 
 def valid_positional(node: ast.Call, minimum: int, maximum: int) -> bool:
@@ -100,18 +81,23 @@ class ComplexityChecker(FlowVisitor):
         elif depth == warning_depth and self.reviewed_loops.get(node.lineno - 1) != node.col_offset:
             self.report("CG013", node, "<loop>", explicit[0], "warning", depth=depth)
 
-    def on_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+    def on_function(self, node: Function) -> None:
         if max(self.config.max_complexity, self.config.max_branches, self.config.max_returns) <= 0:
             return
         complexity, branches, returns = function_metrics(node)
-        header = [deco.lineno for deco in node.decorator_list] + list(range(node.lineno, node.body[0].lineno))
-        for code, name, value, limit in (
-            ("CG002", "complexity", complexity, self.config.max_complexity),
-            ("CG003", "branches", branches, self.config.max_branches),
-            ("CG004", "returns", returns, self.config.max_returns),
-        ):
+        header = []
+        name = "<lambda>"
+        metrics = [("CG002", "complexity", complexity, self.config.max_complexity)]
+        if not isinstance(node, ast.Lambda):
+            name = node.name
+            header = [deco.lineno for deco in node.decorator_list] + list(range(node.lineno, node.body[0].lineno))
+            metrics.extend([
+                ("CG003", "branches", branches, self.config.max_branches),
+                ("CG004", "returns", returns, self.config.max_returns),
+            ])
+        for code, field, value, limit in metrics:
             if 0 < limit < value:
-                self.report(code, node, node.name, header=header, name=node.name, limit=limit, **{name: value})
+                self.report(code, node, name, header=header, name=name, limit=limit, **{field: value})
 
     def on_comprehension_repeat(self, node: ast.AST, repeat: Repeat) -> None:
         limit = self.config.max_comprehension_depth
@@ -334,32 +320,65 @@ def severity(kind: str) -> str:
     return "warning" if kind == "sequence" else "error"
 
 
-def check_source(source: str, config: Config | None = None, filename: str = "<string>") -> list[Violation]:
-    """Проверить исходный код Python и вернуть отсортированные нарушения."""
-    effective_config = config or Config()
-    suppressions, reviewed = parse_comments(source, effective_config.warn_loop_depth > 0)
+def _inspect(source: str, config: Config, filename: Path) -> tuple[list[Violation], Module | None]:
+    suppressions, reviewed, reviewed_calls = parse_comments(
+        source, config.warn_loop_depth > 0, config.call_loops != "off",
+    )
     try:
-        tree = ast.parse(source, filename=filename)
+        tree = ast.parse(source, filename=str(filename))
     except SyntaxError as exc:
         line = exc.lineno or 1
         if suppressed("CG000", line, suppressions):
-            return []
-        return [Violation("CG000", line, (exc.offset or 0) + 1, f"SyntaxError: {exc.msg}", "<syntax>")]
-    checker = ComplexityChecker(effective_config, suppressions, reviewed)
+            return [], None
+        return [Violation("CG000", line, (exc.offset or 0) + 1, f"SyntaxError: {exc.msg}", "<syntax>")], None
+    checker = ComplexityChecker(config, suppressions, reviewed)
     if _REPETITION.search(source):
         checker.visit(tree)
     else:
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, FUNCTIONS):
                 checker.on_function(node)
-    return sorted(checker.violations, key=lambda violation: (violation.line, violation.column, violation.code))
+    module = None
+    if config.call_loops != "off" or config.max_combined_complexity > 0:
+        module = Module(Index(filename, tree, config.max_combined_complexity > 0, "asyncio" in source), reviewed_calls)
+    return checker.violations, module
+
+
+def _location(violation: Violation) -> tuple[int, int, str]:
+    return violation.line, violation.column, violation.code
+
+
+def check_source(source: str, config: Config | None = None, filename: str = "<string>") -> list[Violation]:
+    """Проверить исходный код Python и вернуть отсортированные нарушения."""
+    effective = config or Config()
+    violations, module = _inspect(source, effective, Path(filename))
+    if module is not None:
+        violations.extend(violation for _, violation in graph_violations([module], effective))
+    return sorted(violations, key=_location)
 
 
 def check_file(file_path: Path | str, config: Config | None = None) -> list[Violation]:
     """Прочитать файл Python и проверить его содержимое."""
-    path = Path(file_path)
-    try:
-        source = path.read_text(encoding="utf-8")
-    except (UnicodeDecodeError, OSError) as exc:
-        return [Violation("CG000", 1, 1, f"Failed to read file: {exc}", "<file>")]
-    return check_source(source, config=config, filename=str(path))
+    return [violation for _, violation in check_files([Path(file_path)], config or Config())]
+
+
+def check_files(files: list[Path], config: Config) -> list[tuple[Path, Violation]]:
+    """Проверить переданные файлы и разрешить импорты в режиме project."""
+    results: dict[Path, list[Violation]] = {}
+    modules = []
+    for path in files:
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as exc:
+            results[path] = [Violation("CG000", 1, 1, f"Failed to read file: {exc}", "<file>")]
+            continue
+        violations, module = _inspect(source, config, path)
+        results[path] = violations
+        if module is not None:
+            if config.call_loops == "project":
+                modules.append(module)
+            else:
+                violations.extend(value for _, value in graph_violations([module], config))
+    for path, violation in graph_violations(modules, config) if modules else ():
+        results[path].append(violation)
+    return [(path, value) for path in files for value in sorted(results[path], key=_location)]

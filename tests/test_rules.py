@@ -851,3 +851,306 @@ def test_warn_loop_depth_resets_for_nested_functions_and_separate_helpers() -> N
     assert [(v.code, v.line, v.severity) for v in warnings if v.code in {"CG001", "CG013"}] == [
         ("CG013", 9, "warning"), ("CG001", 10, "error"),
     ]
+
+
+
+def test_cg002_counts_nested_declaration_expressions_in_their_outer_scope() -> None:
+    source = dedent("""
+        def outer(ok):
+            @decorator(1 if ok else 0)
+            def inner(a=1 if ok else 0):
+                return [
+                    token for row in a for token in row if token and ok
+                ]
+            helper = lambda a=1 if ok else 0: a if ok else (1 if a else 0)
+            return inner
+    """)
+    results = [v for v in check_source(source, Config(max_complexity=1)) if v.code == "CG002"]
+    assert [(v.symbol, v.line) for v in results] == [("outer", 2), ("inner", 4), ("<lambda>", 8)]
+    assert [v.message.split(" complexity of ")[1].split()[0] for v in results] == ["4", "5", "3"]
+
+
+def test_cg002_counts_tested_match_alternatives_and_guards() -> None:
+    results = check_source(dedent("""
+        def route(value, ok, ready):
+            match value:
+                case 1 | 2 if ok and ready:
+                    return 1
+                case [3 | 4]:
+                    return 2
+                case _:
+                    return 0
+    """), Config(max_complexity=6))
+    assert [(v.symbol, v.message) for v in results if v.code == "CG002"] == [
+        ("route", "Function 'route' has cyclomatic complexity of 7 (limit: 6)"),
+    ]
+
+
+def call_rules(source: str, **options) -> list:
+    return [
+        v for v in check_source(dedent(source), Config(**options), "orders.py")
+        if v.code in {"CG014", "CG015"}
+    ]
+
+
+def test_call_loop_chain_uses_deepest_path_and_does_not_add_adjacent_loops() -> None:
+    results = call_rules("""
+        def lookup(items):
+            for item in items:
+                while item:
+                    break
+            for other in items:
+                send(other)
+        def shallow(items):
+            for item in items:
+                send(item)
+        def collect(items):
+            shallow(items)
+            lookup(items)
+        def orders(batches):
+            for batch in batches:
+                collect(batch)
+    """, call_loops="file")
+    assert len(results) == 1
+    assert (results[0].code, results[0].line, results[0].loop_line, results[0].severity, results[0].depth) == (
+        "CG014", 16, 15, "warning", 3,
+    )
+    assert results[0].call_chain == ("Loop orders.py:15", "collect()", "lookup()", "Loop orders.py:4")
+
+
+def test_call_resolver_links_closures_aliases_and_methods_but_ignores_shadowing() -> None:
+    results = call_rules("""
+        def outer(data, unknown):
+            def scan(values):
+                for val in values:
+                    yield_result(val)
+            def closure(values):
+                scan(values)
+            alias = closure
+            for row in data:
+                alias(row)
+                unknown.scan(row)
+        class Processor:
+            def scan(self, rows):
+                for row in rows:
+                    yield_result(row)
+            def run(self, batches):
+                for batch in batches:
+                    self.scan(batch)
+                    Processor.scan(self, batch)
+            @classmethod
+            def class_scan(cls, rows):
+                for row in rows:
+                    yield_result(row)
+            @classmethod
+            def run_class(cls, batches):
+                for batch in batches:
+                    cls.class_scan(batch)
+        def no_guess(data, scan, Processor):
+            for row in data:
+                scan(row)
+                Processor.scan(row)
+        def rebound(data):
+            def scan(values):
+                for val in values:
+                    yield_result(val)
+            scan = custom()
+            for row in data:
+                scan(row)
+    """, call_loops="file", warn_loop_depth=2)
+    assert [(v.symbol, v.depth) for v in results] == [
+        ("alias", 2), ("self.scan", 2), ("Processor.scan", 2), ("cls.class_scan", 2),
+    ]
+
+
+def test_recursive_calls_stop_when_a_definition_repeats() -> None:
+    results = call_rules("""
+        def a(items):
+            for item in items:
+                a(item)
+                b(item)
+        def b(items):
+            for item in items:
+                a(item)
+        def wrapper(items):
+            for item in items:
+                a(item)
+    """, call_loops="file")
+    assert [(v.symbol, v.depth, v.call_chain) for v in results] == [
+        ("a", 3, ("Loop orders.py:10", "a()", "b()", "Loop orders.py:7")),
+    ]
+
+
+def test_calls_in_loop_test_sources_else_and_unused_bodies() -> None:
+    results = call_rules("""
+        def a(values):
+            for value in values:
+                use(value)
+        def process(items):
+            for x in a(items):
+                pass
+            else:
+                a(items)
+            while a(items):
+                break
+            for group in items:
+                for x in a(group):
+                    def deferred():
+                        a(x)
+                else:
+                    a(group)
+    """, call_loops="file", warn_loop_depth=2)
+    assert [(v.symbol, v.line, v.depth) for v in results] == [
+        ("a", 10, 2), ("a", 13, 2), ("a", 17, 2),
+    ]
+
+
+def test_generators_and_async_functions_only_contribute_when_consumed() -> None:
+    results = call_rules("""
+        async def task(items):
+            for item in items:
+                use(item)
+        def gen(items):
+            for item in items:
+                yield item
+        async def agen(items):
+            for item in items:
+                yield item
+        async def run(batches):
+            for batch in batches:
+                task(batch)
+                gen(batch)
+                agen(batch)
+                await task(batch)
+                list(gen(batch))
+                for item in gen(batch):
+                    use(item)
+                async for item in agen(batch):
+                    use(item)
+                pending = task(batch)
+                await pending
+        def not_builtin(list, batches):
+            for batch in batches:
+                list(gen(batch))
+    """, call_loops="file", warn_loop_depth=2)
+    assert [(v.symbol, v.line) for v in results] == [
+        ("task", 16), ("gen", 17), ("gen", 18), ("agen", 20), ("pending", 23),
+    ]
+
+
+def test_combined_complexity_counts_only_called_nested_definitions_once() -> None:
+    source = """
+        def outer(flag):
+            def first(a):
+                if a:
+                    return a if flag else False
+            second = lambda a: a if a else (1 if flag else 0)
+            def unused(a):
+                return a if a and flag else 0
+            call = second
+            if flag:
+                first(flag)
+                call(flag)
+                first(flag)
+                standalone(flag)
+        def standalone(a):
+            if a:
+                return a if a > 1 else False
+    """
+    assert not call_rules(source)
+    result = call_rules(source, max_complexity=0, max_combined_complexity=3)
+    assert len(result) == 1
+    assert (result[0].code, result[0].symbol, result[0].severity) == ("CG015", "outer", "warning")
+    assert "combined complexity 6" in result[0].message
+    assert "Local complexity 2. Nested contributions: first +2, <lambda> +2" in result[0].message
+
+
+def test_combined_complexity_deduplicates_diamond_and_mutual_recursion() -> None:
+    results = call_rules("""
+        def outer(flag):
+            def shared(a):
+                if a:
+                    left(a)
+            def left(a):
+                shared(a)
+            def right(a):
+                shared(a)
+            def shadowed(a):
+                if a:
+                    return 1 if flag else 0
+            def invoke(shadowed):
+                shadowed(flag)
+            invoke(custom)
+            left(flag)
+            right(flag)
+    """, max_complexity=0, max_combined_complexity=1)
+    assert [(v.symbol, v.code) for v in results] == [("outer", "CG015")]
+    assert "combined complexity 2" in results[0].message
+    assert results[0].message.endswith("shared +1")
+
+
+
+
+def test_asyncio_schedulers_count_known_coroutines_for_both_rules() -> None:
+    results = call_rules("""
+        import asyncio as aio
+        from asyncio import gather as together, TaskGroup as Group
+
+        async def run(batches, arbitrary):
+            async def work(items):
+                for item in items:
+                    if item:
+                        use(item)
+            for batch in batches:
+                work(batch)
+                await together(work(batch), work(batch))
+                aio.create_task(coro=work(batch))
+                async with Group() as group:
+                    group.create_task(work(batch))
+                group.create_task(work(batch))
+                arbitrary.create_task(work(batch))
+
+        async def shadow(aio, batches):
+            async def work(items):
+                for item in items:
+                    use(item)
+            for batch in batches:
+                aio.create_task(work(batch))
+    """, call_loops="file", warn_loop_depth=2, max_complexity=0, max_combined_complexity=3)
+    assert [(v.code, v.symbol, v.line) for v in results] == [
+        ("CG015", "run", 5),
+        ("CG014", "work", 12), ("CG014", "work", 12),
+        ("CG014", "work", 13), ("CG014", "work", 15),
+    ]
+    assert "combined complexity 4" in results[0].message
+    assert results[0].message.endswith("work +2")
+
+
+
+def test_dynamic_method_writes_and_comprehension_walrus_do_not_guess_loop_targets() -> None:
+    assert not call_rules("""
+        def lookup(rows):
+            for row in rows:
+                use(row)
+        class Processor:
+            def __init__(self, custom):
+                self.scan = custom
+            def scan(self, rows):
+                for row in rows:
+                    use(row)
+            def run(self, groups):
+                for group in groups:
+                    self.scan(group)
+        class Patcher:
+            def scan(self, rows):
+                for row in rows:
+                    use(row)
+            def run(self, groups):
+                for group in groups:
+                    self.scan(group)
+        Patcher.scan = external_function
+        def run(groups, choose):
+            selected = [group for group in groups if (lookup := choose(group))]
+            for group in selected:
+                lookup(group)
+    """, call_loops="file", warn_loop_depth=2)

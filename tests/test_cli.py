@@ -237,3 +237,47 @@ def test_warn_loop_depth_toml_and_cli_thresholds(tmp_path, capsys) -> None:
     assert [(v["code"], v["severity"]) for v in json.loads(capsys.readouterr().out)] == [
         ("CG001", "error"),
     ]
+
+
+
+def test_project_mode_links_only_supplied_module_paths_and_formats_call_chain(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.chdir(tmp_path)
+    pkg = tmp_path / "demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "users.py").write_text(
+        "raise RuntimeError('analysis must never import this file')\n"
+        "def lookup(items):\n"
+        "    for item in items:\n"
+        "        use(item)\n",
+        encoding="utf-8",
+    )
+    (pkg / "wrap.py").write_text(
+        "from .users import lookup as call_lookup\n"
+        "def collect(items):\n"
+        "    call_lookup(items)\n",
+        encoding="utf-8",
+    )
+    (pkg / "orders.py").write_text(
+        "from demo import wrap as helpers\n"
+        "import demo.users\n"
+        "def orders(batches):\n"
+        "    for batch in batches:\n"
+        "        helpers.collect(batch)\n"
+        "        demo.users.lookup(batch)\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "pyproject.toml"
+    config.write_text('[tool.complexity-guard]\ncall-loops = "project"\nwarn-loop-depth = 2\n', encoding="utf-8")
+    args = ["--config", str(config), "--format=json"]
+    assert run(args + ["demo/orders.py"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert run(args + ["--call-loops=file", "demo"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert run(args + ["demo"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [(v["code"], v["line"], v["depth"], v["call_chain"]) for v in data] == [
+        ("CG014", 5, 2, ["Loop demo/orders.py:4", "collect()", "lookup()", "Loop demo/users.py:3"]),
+        ("CG014", 6, 2, ["Loop demo/orders.py:4", "lookup()", "Loop demo/users.py:3"]),
+    ]
+    assert run(args + ["--fail-on=warning", "demo"]) == 1

@@ -4,6 +4,7 @@ import ast
 from dataclasses import dataclass, field, replace
 
 from ._facts import SMALL, UNKNOWN, EffectIndex, Effects, Fact, join_facts, loaded_names, root_name, target_names
+from ._metrics import Function
 from ._values import annotation_kind, value_fact
 
 
@@ -193,6 +194,7 @@ class FlowVisitor(ast.NodeVisitor):
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
+        self.on_function(node)
         self.visit_function(node.args, node, [node.body])
 
     def visit_function(self, arguments: ast.arguments, node: ast.AST, body: list[ast.AST]) -> None:
@@ -308,5 +310,5 @@ class FlowVisitor(ast.NodeVisitor):
     def on_comprehension_repeat(self, node: ast.AST, repeat: Repeat) -> None:
         pass
 
-    def on_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+    def on_function(self, node: Function) -> None:
         pass

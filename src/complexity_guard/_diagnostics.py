@@ -23,6 +23,8 @@ _MESSAGES = {
         "CG011": "Повторная сортировка '{target}' может дать O(N×M log M). Проверьте, можно ли один раз отсортировать данные до цикла",
         "CG012": "'{target}' может выполнять запрос к БД на каждый элемент. Проверьте, можно ли загрузить данные одним запросом или пакетами",
         "CG013": "Вложенный цикл глубины {depth}. Проверьте объём повторного обхода или укажите причину в отметке reviewed-loop",
+        "CG014": "Возможна вложенность {depth}. {chain}",
+        "CG015": "Сложность '{name}' с вызываемыми вложенными функциями {combined} (лимит: {limit}). Локально {local}. Вклад вложенных функций: {contributions}",
     },
     "en": {
         "CG001": "Loop nesting depth {depth} exceeds limit of {limit}. Consider replacing repeated searches with an index",
@@ -38,6 +40,8 @@ _MESSAGES = {
         "CG011": "Repeated sorting of '{target}' can cost O(N×M log M). Check whether the data can be sorted once before the loop",
         "CG012": "'{target}' can issue a database query per item. Consider fetching the data in a single query or in batches",
         "CG013": "Nested loop at depth {depth}. Check the repeated work or document the reason with a reviewed-loop comment",
+        "CG014": "Possible loop nesting depth {depth}. {chain}",
+        "CG015": "Function '{name}' and its called nested functions have combined complexity {combined} (limit: {limit}). Local complexity {local}. Nested contributions: {contributions}",
     },
 }
 _LOOP_LOCATION = {"ru": "Строка внешнего цикла: {line}.", "en": "Outer loop at line {line}."}
@@ -58,6 +62,9 @@ _ADVICE = {
 _NOQA = re.compile(r"^#\s*noqa\b(?:\s*:\s*([a-z0-9_]+(?:\s*,\s*[a-z0-9_]+)*))?", re.IGNORECASE)
 
 _REVIEWED_LOOP = re.compile(r"^#\s*complexity-guard:\s*reviewed-loop\s+[-–—]\s+(.+)$")
+_REVIEWED_CALL = re.compile(
+    r"^#\s*complexity-guard:\s*reviewed-call\s+([\w.]+|<lambda>)\s+depth=([0-9]{1,6})\s+[-–—]\s+(.+)$"
+)
 _REASON_WORD = re.compile(r"[^\W\d_]{3,}")
 _PLACEHOLDERS = frozenset({
     "todo", "tbd", "fixme", "reason", "reviewed", "loop", "ok", "okay", "yes", "just",
@@ -79,6 +86,8 @@ class Violation:
     symbol: str
     loop_line: int | None = None
     severity: str = "error"
+    depth: int | None = None
+    call_chain: tuple[str, ...] = ()
 
     def format(self, file_path: str | Path) -> str:
         prefix = "warning: " if self.severity == "warning" else ""
@@ -91,12 +100,19 @@ def display(node: ast.AST) -> str:
     return label if len(label) <= 100 else label[:97] + "..."
 
 
-def parse_comments(source: str, review_loops: bool) -> tuple[dict[int, set[str]], dict[int, int]]:
+def parse_comments(
+    source: str, review_loops: bool, review_calls: bool = False,
+) -> tuple[dict[int, set[str]], dict[int, int], dict[int, tuple[int, str, int]]]:
     """Собрать noqa и отметки проверки из комментариев."""
     suppressions: dict[int, set[str]] = {}
     reviewed: dict[int, int] = {}
-    if "noqa" not in source.lower() and not (review_loops and "reviewed-loop" in source):
-        return suppressions, reviewed
+    reviewed_calls: dict[int, tuple[int, str, int]] = {}
+    if (
+        "noqa" not in source.lower() and not (review_loops and "reviewed-loop" in source)
+        and not (review_calls and "reviewed-call" in source)
+    ):
+        return suppressions, reviewed, reviewed_calls
+    lines = source.splitlines() if review_calls and "reviewed-call" in source else []
     try:
         for token in tokenize.generate_tokens(StringIO(source).readline):
             if token.type != tokenize.COMMENT:
@@ -107,12 +123,16 @@ def parse_comments(source: str, review_loops: bool) -> tuple[dict[int, set[str]]
                     {code.strip().upper() for code in match[1].split(",")}
                     if match[1] else {"*"}
                 )
-            if review_loops and not token.line[:column].strip():
-                if (match := _REVIEWED_LOOP.fullmatch(token.string)) and meaningful_reason(match[1]):
-                    reviewed[line] = column
+            if token.line[:column].strip():
+                continue
+            if review_loops and (match := _REVIEWED_LOOP.fullmatch(token.string)) and meaningful_reason(match[1]):
+                reviewed[line] = column
+            if lines and line < len(lines) and column == len(lines[line]) - len(lines[line].lstrip()):
+                if (match := _REVIEWED_CALL.fullmatch(token.string)) and meaningful_reason(match[3]):
+                    reviewed_calls[line] = column, match[1], int(match[2])
     except (tokenize.TokenError, SyntaxError):
         pass
-    return suppressions, reviewed
+    return suppressions, reviewed, reviewed_calls
 
 
 def meaningful_reason(reason: str) -> bool:

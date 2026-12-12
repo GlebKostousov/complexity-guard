@@ -8,7 +8,7 @@ import sys
 from typing import Sequence
 
 from . import __version__
-from .checker import Violation, check_file
+from .checker import Violation, check_files
 from .config import Config, get_config
 
 
@@ -107,6 +107,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Максимальная цикломатическая сложность функции (по умолчанию: 5, strict: 3).",
     )
     parser.add_argument(
+        "--call-loops", choices=("off", "file", "project"), default=None,
+        help="Учитывать циклы вызываемых функций в файле или переданных файлах проекта (CG014).",
+    )
+    parser.add_argument(
+        "--max-combined-complexity", type=int, default=None,
+        help="Лимит сложности функции и вызываемых вложенных функций (CG015, 0 отключает).",
+    )
+    parser.add_argument(
         "--max-branches",
         type=int,
         default=None,
@@ -202,15 +210,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _collect_all_violations(files: list[Path], config: Config) -> list[tuple[Path, Violation]]:
-    """Проверь список файлов и собери все найденные нарушения."""
-    violations: list[tuple[Path, Violation]] = []
-    for file_path in files:
-        for v in check_file(file_path, config=config):
-            violations.append((file_path, v))
-    return violations
-
-
 def _output_json(violations: list[tuple[Path, Violation]]) -> None:
     """Выведи нарушения в формате JSON."""
     data = [
@@ -223,6 +222,7 @@ def _output_json(violations: list[tuple[Path, Violation]]) -> None:
             "symbol": v.symbol,
             "severity": v.severity,
             "loop_line": v.loop_line,
+            **({"depth": v.depth, "call_chain": v.call_chain} if v.depth is not None else {}),
         }
         for p, v in violations
     ]
@@ -298,6 +298,8 @@ def run(argv: Sequence[str] | None = None) -> int:
         max_loop_depth=args.max_loop_depth,
         warn_loop_depth=args.warn_loop_depth,
         max_complexity=args.max_complexity,
+        max_combined_complexity=args.max_combined_complexity,
+        call_loops=args.call_loops,
         max_branches=args.max_branches,
         max_returns=args.max_returns,
         check_linear_in_loop=args.check_linear_in_loop,
@@ -313,7 +315,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     )
 
     files = collect_python_files(args.paths, config)
-    violations = _collect_all_violations(files, config)
+    violations = check_files(files, config)
     _output_results(args.format, violations, len(files), args.quiet, config.lang)
     return int(any(v.severity == "error" or config.fail_on == "warning" for _, v in violations))
 

@@ -225,3 +225,31 @@ for group in groups:
     assert [v.line for v in check_source(source, Config(warn_loop_depth=2)) if v.code == "CG013"] == [
         4, 7, 10, 14, 17, 20,
     ]
+
+
+
+def test_reviewed_call_is_bound_to_call_name_depth_and_reason() -> None:
+    from complexity_guard.config import Config
+
+    source = """
+def lookup(items):
+    for item in items:
+        use(item)
+def orders(batches):
+    for batch in batches:
+        # complexity-guard: reviewed-call lookup depth=2 — список ограничен тремя кодами
+        result = lookup(batch)
+        # complexity-guard: reviewed-loop — список ограничен тремя кодами
+        lookup(batch)
+        # complexity-guard: reviewed-call other depth=2 — список ограничен тремя кодами
+        lookup(batch)
+        # complexity-guard: reviewed-call lookup depth=2 — TODO уточнить объём списка
+        lookup(batch)
+        for group in batch:
+            # complexity-guard: reviewed-call lookup depth=2 — список ограничен тремя кодами
+            lookup(group)
+"""
+    violations = check_source(source, Config(call_loops="file", warn_loop_depth=2))
+    assert [(v.code, v.line, v.depth) for v in violations if v.code in {"CG013", "CG014"}] == [
+        ("CG014", 10, 2), ("CG014", 12, 2), ("CG014", 14, 2), ("CG013", 15, None), ("CG014", 17, 3),
+    ]
