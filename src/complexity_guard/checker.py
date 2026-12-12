@@ -10,6 +10,7 @@ from ._diagnostics import Violation, display, message, parse_comments, suppresse
 from ._facts import COMPREHENSIONS, FUNCTIONS, GROWTH, SMALL, child_collection_root, loaded_names, simple_path, target_names
 from ._flow import FlowVisitor, Repeat
 from ._metrics import Function, function_metrics
+from ._runtime import check_call as check_runtime_call
 from ._sql_reads import SqlFacts
 from ._values import reference
 from .config import Config
@@ -32,13 +33,15 @@ class ComplexityChecker(FlowVisitor):
         self, config: Config, suppressions: dict[int, set[str]],
         reviewed_loops: dict[int, int] | None = None,
     ) -> None:
-        super().__init__(track_iterations=config.check_n_plus_one)
+        super().__init__(track_iterations=config.check_n_plus_one or config.check_runtime_costs)
         self.config = config
         self.sql = SqlFacts() if config.check_n_plus_one else None
         self.suppressions = suppressions
         self.reviewed_loops = reviewed_loops or {}
+        self.used_loop_reviews: set[int] = set()
         self.violations: list[Violation] = []
         self._covered: set[ast.AST] = set()
+        self.directly_awaited: ast.AST | None = None
 
     def report(
         self, code: str, node: ast.AST, symbol: str, loop: Repeat | None = None,
@@ -80,8 +83,19 @@ class ComplexityChecker(FlowVisitor):
         depth = len(explicit)
         if 0 < limit < depth:
             self.report("CG001", node, "<loop>", depth=depth, limit=limit)
-        elif depth == warning_depth and self.reviewed_loops.get(node.lineno - 1) != node.col_offset:
-            self.report("CG013", node, "<loop>", explicit[0], "warning", depth=depth)
+        elif depth == warning_depth:
+            if self.reviewed_loops.get(node.lineno - 1) == node.col_offset:
+                self.used_loop_reviews.add(node.lineno - 1)
+            else:
+                self.report("CG013", node, "<loop>", explicit[0], "warning", depth=depth)
+
+    def report_stale_loop_reviews(self) -> None:
+        for line in self.reviewed_loops.keys() - self.used_loop_reviews:
+            column = self.reviewed_loops[line] + 1
+            self.violations.append(Violation(
+                "CG022", line, column, message(self.config.lang, "CG022", target="reviewed-loop"),
+                "reviewed-loop", severity="warning",
+            ))
 
     def on_function(self, node: Function) -> None:
         if max(self.config.max_complexity, self.config.max_branches, self.config.max_returns) <= 0:
@@ -149,6 +163,8 @@ class ComplexityChecker(FlowVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         if self.sql is not None:
             self.sql.visit_call(self, node)
+        if self.config.check_runtime_costs:
+            check_runtime_call(self, node)
         if self.repeats:
             if isinstance(node.func, ast.Attribute):
                 self.check_method_call(node)
@@ -161,6 +177,12 @@ class ComplexityChecker(FlowVisitor):
         self.generic_visit(node)
         if isinstance(node.func, ast.Attribute) and node.func.attr in GROWTH:
             self.forget_size(node.func.value)
+
+    def visit_Await(self, node: ast.Await) -> None:
+        previous = self.directly_awaited
+        self.directly_awaited = node.value
+        self.visit(node.value)
+        self.directly_awaited = previous
 
     def check_method_call(self, node: ast.Call) -> None:
         func = node.func
@@ -311,12 +333,14 @@ def _inspect(source: str, config: Config, filename: Path) -> tuple[list[Violatio
             return [], None
         return [Violation("CG000", line, (exc.offset or 0) + 1, f"SyntaxError: {exc.msg}", "<syntax>")], None
     checker = ComplexityChecker(config, suppressions, reviewed)
-    if config.check_n_plus_one or _REPETITION.search(source):
+    if config.check_n_plus_one or config.check_runtime_costs or _REPETITION.search(source):
         checker.visit(tree)
     else:
         for node in ast.walk(tree):
             if isinstance(node, FUNCTIONS):
                 checker.on_function(node)
+    if config.check_runtime_costs and config.call_loops == "project":
+        checker.report_stale_loop_reviews()
     module = None
     if config.call_loops != "off" or config.max_combined_complexity > 0 or checker.sql is not None:
         module = Module(

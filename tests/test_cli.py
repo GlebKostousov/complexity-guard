@@ -6,6 +6,23 @@ from pathlib import Path
 from complexity_guard.cli import run
 
 
+def test_runtime_checks_are_opt_in_and_respect_warning_threshold(tmp_path, capsys) -> None:
+    source = tmp_path / "async_app.py"
+    source.write_text("import time\nasync def refresh():\n    time.sleep(2)\n", encoding="utf-8")
+    config = tmp_path / "pyproject.toml"
+    config.write_text("[tool.complexity-guard]\n", encoding="utf-8")
+    args = ["--config", str(config), "--format=json", str(source)]
+    assert run(args) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert run(args + ["--check-runtime-costs"]) == 0
+    assert [row["code"] for row in json.loads(capsys.readouterr().out)] == ["CG018"]
+    config.write_text("[tool.complexity-guard]\ncheck-runtime-costs=true\n", encoding="utf-8")
+    assert run(args + ["--fail-on=warning"]) == 1
+    assert [row["severity"] for row in json.loads(capsys.readouterr().out)] == ["warning"]
+    assert run(args + ["--no-check-runtime-costs", "--fail-on=warning"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
 def test_cli_clean_file_returns_zero(tmp_path: Path, capsys) -> None:
     """Проверь возврат кода 0 и сообщения об успехе при проверке чистого файла."""
     file = tmp_path / "clean.py"

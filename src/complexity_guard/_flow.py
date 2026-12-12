@@ -20,6 +20,7 @@ class Repeat:
     source: ast.AST | None = None
     parent: ast.AST | None = None
     batched: bool = False
+    bounded: bool = False
 
     @property
     def line(self) -> int:
@@ -35,6 +36,7 @@ class FlowVisitor(ast.NodeVisitor):
         self.typed_fields: dict[ast.AST, dict[str, Fact]] = {}
         self.facts: dict[str, Fact] = {}
         self.repeats: list[Repeat] = []
+        self.in_async_function = False
 
     def visit_Module(self, node: ast.Module) -> None:
         self.index.visit(node)
@@ -192,7 +194,9 @@ class FlowVisitor(ast.NodeVisitor):
         self.visit(node.context_expr)
         if node.optional_vars is not None:
             context = self.fact(node.context_expr)
-            self.bind(node.optional_vars, context if context.kind in {"session", "async_session", "unit_of_work"} else UNKNOWN)
+            self.bind(node.optional_vars, context if context.kind in {
+                "session", "async_session", "unit_of_work", "task_group",
+            } else UNKNOWN)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self.visit_block(node.decorator_list)
@@ -209,6 +213,8 @@ class FlowVisitor(ast.NodeVisitor):
     def visit_function(self, arguments: ast.arguments, node: ast.AST, body: list[ast.AST]) -> None:
         self.visit_block([*arguments.defaults, *(arg for arg in arguments.kw_defaults if arg is not None)])
         facts, repeats = self.facts, self.repeats
+        asynchronous = self.in_async_function
+        self.in_async_function = isinstance(node, ast.AsyncFunctionDef)
         effects = self.index.blocks[node]
         self.facts, self.repeats = facts.copy(), []
         self.facts.update(dict.fromkeys(effects.binds | effects.adds | effects.external, UNKNOWN))
@@ -222,6 +228,7 @@ class FlowVisitor(ast.NodeVisitor):
         self.facts.update(self.typed_fields.get(node, {}))
         self.visit_block(body)
         self.facts, self.repeats = facts, repeats
+        self.in_async_function = asynchronous
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self.visit_block([*node.decorator_list, *node.bases, *node.keywords])
@@ -285,7 +292,10 @@ class FlowVisitor(ast.NodeVisitor):
         collection = source.func.value if isinstance(source, ast.Call) and isinstance(source.func, ast.Attribute) else source
         size = self.fact(source).size if root_name(collection) not in growth else None
         batched = isinstance(source, ast.Call) and reference(source.func, self.facts) == "itertools.batched"
-        repeat = Repeat(node, size is not None and size <= SMALL, targets, changes, self.aliases(effects.sorts), strings, batched=batched)
+        repeat = Repeat(
+            node, size is not None and size <= SMALL, targets, changes, self.aliases(effects.sorts),
+            strings, source=source, batched=batched, bounded=size is not None,
+        )
         self.facts = self.facts.copy()
         for name in growth & self.facts.keys() - effects.binds:
             self.facts[name] = replace(self.facts[name], size=None, integer=None)
@@ -340,6 +350,7 @@ class FlowVisitor(ast.NodeVisitor):
             repeat = Repeat(
                 generator.iter, size is not None and size <= SMALL, targets,
                 changes=targets, comprehension=True, source=generator.iter,
+                bounded=size is not None,
             )
             self.repeats.append(repeat)
             self.on_comprehension_repeat(node, repeat)

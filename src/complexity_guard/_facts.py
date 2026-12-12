@@ -7,7 +7,7 @@ COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 SMALL = 8
 
-BUILTINS = frozenset({"dict", "frozenset", "list", "next", "range", "set", "sorted", "str", "tuple"})
+BUILTINS = frozenset({"dict", "frozenset", "list", "max", "min", "next", "range", "set", "sorted", "str", "sum", "tuple"})
 ANNOTATIONS = {
     **{name: name for name in ("list", "tuple", "dict", "set", "frozenset", "str", "deque")},
     "List": "list",
@@ -35,6 +35,7 @@ class Fact:
     reference: str = ""
     iterations: frozenset[ast.AST] = frozenset()
     parameters: frozenset[str] = frozenset()
+    sql_bound: str = ""
 
 
 UNKNOWN = Fact()
@@ -252,5 +253,6 @@ def join_facts(paths: list[dict[str, Fact]]) -> dict[str, Fact]:
                 kind, size,
                 iterations=frozenset.intersection(*(f.iterations for f in facts)),
                 parameters=frozenset.intersection(*(f.parameters for f in facts)),
+                sql_bound=first.sql_bound if kind and all(f.sql_bound == first.sql_bound for f in facts) else "",
             )
     return merged

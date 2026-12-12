@@ -414,3 +414,36 @@ def update(batches):
     assert remaining.path_token == second.path_token
     for invalid in (f"2:{first.path_token},3:{second.path_token}", f"3:{first.path_token},3:{first.path_token}", f"3:{first.path_token},bad"):
         assert [v.path_token for v in find(annotated(invalid))] == [first.path_token, second.path_token]
+
+
+def test_runtime_audit_warns_about_unused_loop_and_call_paths_only_in_project() -> None:
+    from dataclasses import replace
+
+    from complexity_guard.config import Config
+
+    source = """
+def lookup(rows):
+    for row in rows:
+        # complexity-guard: reviewed-loop — строки читаются один раз
+        for cell in row:
+            process(cell)
+def update(batches):
+    # complexity-guard: reviewed-loop — входной справочник обновляется однократно
+    for batch in batches:
+        lookup(batch)
+"""
+    config = Config(call_loops="project", check_runtime_costs=True, warn_loop_depth=2)
+    route, = [v for v in check_source(source, config) if v.code == "CG014"]
+    stale = "1" * 20
+    annotated = source.replace(
+        "        lookup(batch)",
+        f"        # complexity-guard: accepted-call lookup paths=3:{route.path_token},3:{stale} — справочник имеет ограниченный размер\n"
+        "        lookup(batch)",
+    )
+    findings = check_source(annotated, config)
+    assert [v.symbol for v in findings if v.code == "CG022"] == [
+        "reviewed-loop", f"accepted-call lookup 3:{stale}",
+    ]
+    assert [v.depth for v in findings if v.code == "CG014"] == [2]
+    assert all(v.code != "CG013" for v in findings)
+    assert not any(v.code == "CG022" for v in check_source(annotated, replace(config, call_loops="file")))

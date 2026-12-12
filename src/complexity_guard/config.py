@@ -34,6 +34,7 @@ _BOOL_FIELDS = (
     "check_quadratic_methods",
     "check_string_concat",
     "check_n_plus_one",
+    "check_runtime_costs",
     "warn_only_performance",
     "block_call_depth",
     "all_call_paths",
@@ -67,6 +68,7 @@ class Config:
     block_call_depth: bool = False
     all_call_paths: bool = False
     block_combined_complexity: bool = False
+    check_runtime_costs: bool = False
 
     def apply_strict_mode(self) -> None:
         """Примени строгие лимиты при включении строгого режима."""
@@ -237,6 +239,7 @@ def get_config(
     block_call_depth: bool | None = None,
     all_call_paths: bool | None = None,
     block_combined_complexity: bool | None = None,
+    check_runtime_costs: bool | None = None,
 ) -> Config:
     """Собери итоговую конфигурацию с приоритетом CLI-флагов над pyproject.toml."""
     toml_path = config_file or find_pyproject_toml()
@@ -259,6 +262,7 @@ def get_config(
         "check_quadratic_methods": check_quadratic_methods,
         "check_string_concat": check_string_concat,
         "check_n_plus_one": check_n_plus_one,
+        "check_runtime_costs": check_runtime_costs,
         "warn_only_performance": warn_only_performance,
         "fail_on": fail_on,
         "max_comprehension_depth": max_comprehension_depth,

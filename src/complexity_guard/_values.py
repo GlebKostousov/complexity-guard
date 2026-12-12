@@ -28,13 +28,19 @@ _CONSTRUCTORS = {
 _SELECT_STEPS = frozenset({
     "where", "filter", "filter_by", "join", "join_from", "outerjoin", "outerjoin_from", "options",
     "select_from", "order_by", "limit", "offset", "distinct", "group_by", "having", "with_for_update",
-    "execution_options", "params", "add_columns", "with_only_columns", "union", "union_all",
+    "execution_options", "params", "add_columns", "with_only_columns", "union", "union_all", "fetch",
 })
 _SQL_TYPES = {
     "Session": "session", "AsyncSession": "async_session", "sessionmaker": "session_factory",
     "async_sessionmaker": "async_session_factory", "Select": "select", "CompoundSelect": "select",
 }
 _FACTORIES = {"session_factory": "session", "async_session_factory": "async_session"}
+_SQL_AGGREGATES = frozenset(f"sqlalchemy.func.{name}" for name in ("avg", "count", "max", "min", "sum"))
+_SQL_DML = frozenset(
+    f"{namespace}.{operation}"
+    for namespace in ("sqlalchemy", "sqlalchemy.sql", "sqlalchemy.sql.dml", "sqlalchemy.sql.expression")
+    for operation in ("insert", "update", "delete")
+)
 
 
 def sql_kind(path: str) -> str:
@@ -82,6 +88,9 @@ def annotation_kind(node: ast.AST | None, facts: dict[str, Fact]) -> str:
 
 
 def value_fact(node: ast.AST | None, facts: dict[str, Fact]) -> Fact:
+    if isinstance(node, ast.Await):
+        awaited = value_fact(node.value, facts)
+        return awaited if awaited.kind == "sql_result" else UNKNOWN
     if isinstance(node, ast.Name):
         return facts.get(node.id, UNKNOWN)
     if isinstance(node, ast.Attribute):
@@ -149,6 +158,10 @@ def call_fact(node: ast.Call, facts: dict[str, Fact]) -> Fact:
     path = reference(node.func, facts)
     if path == "range":
         return Fact("range", range_size(node, facts), node)
+    if path == "min" and len(node.args) >= 2 and not node.keywords:
+        return Fact(origin=node)
+    if path == "asyncio.TaskGroup":
+        return Fact("task_group", origin=node)
     if kind := sql_kind(path):
         if kind in _FACTORIES:
             configured = next((kw.value for kw in node.keywords if kw.arg == "class_"), None)
@@ -162,7 +175,14 @@ def call_fact(node: ast.Call, facts: dict[str, Fact]) -> Fact:
             and reference(child.func, facts).startswith("sqlalchemy.func.pg_advisory_")
             for arg in node.args for child in ast.walk(arg)
         )
-        return UNKNOWN if advisory else Fact("select", origin=node)
+        aggregate = bool(node.args) and all(
+            isinstance(arg, ast.Call) and
+            reference(arg.func, facts) in _SQL_AGGREGATES
+            for arg in node.args
+        )
+        return UNKNOWN if advisory else Fact("select", origin=node, sql_bound="singleton" if aggregate else "")
+    if path in _SQL_DML:
+        return Fact("sql_write", origin=node)
     if isinstance(node.func, (ast.Name, ast.Call)) and (factory := _FACTORIES.get(value_fact(node.func, facts).kind)):
         return Fact(factory, origin=node)
     kind = _CONSTRUCTORS.get(path, "")
@@ -184,12 +204,46 @@ def call_fact(node: ast.Call, facts: dict[str, Fact]) -> Fact:
         if owner in _FACTORIES and node.func.attr == "begin":
             return Fact(_FACTORIES[owner], origin=node)
         if owner == "select" and node.func.attr in _SELECT_STEPS:
-            return Fact("select", origin=node)
+            return Fact("select", origin=node, sql_bound=select_bound(node, receiver))
+        if owner == "sql_write" and node.func.attr in {"values", "where", "returning", "execution_options", "ordered_values"}:
+            return Fact("sql_write", origin=node)
+        if owner in {"session", "async_session"} and node.func.attr in {"execute", "scalars"}:
+            statement = value_fact(call_argument(node, 0, "statement"), facts)
+            if statement.kind == "select":
+                return Fact("sql_result", origin=node, sql_bound=statement.sql_bound)
+        if owner == "sql_result" and node.func.attr in {"scalars", "mappings", "unique", "tuples", "yield_per"}:
+            return Fact("sql_result", origin=node, sql_bound=receiver.sql_bound)
         if owner == "str" and node.func.attr in {"split", "rsplit", "splitlines"}:
             return Fact("list", origin=node)
         if owner == "str" and node.func.attr in {"format", "join"}:
             return Fact("str", origin=node)
     return UNKNOWN
+
+
+def call_argument(node: ast.Call, index: int, name: str) -> ast.expr | None:
+    if index < len(node.args):
+        return node.args[index]
+    return next((keyword.value for keyword in node.keywords if keyword.arg == name), None)
+
+
+def select_bound(node: ast.Call, receiver: Fact) -> str:
+    method = node.func.attr
+    if method in {"union", "union_all"}:
+        return ""
+    if method in {"limit", "fetch"}:
+        count = call_argument(node, 0, "limit" if method == "limit" else "count")
+        # A percentage or WITH TIES fetch is not a fixed row bound.
+        if count is None or isinstance(count, ast.Constant) and count.value is None:
+            return ""
+        flags = [*node.args[1:], *(kw.value for kw in node.keywords if kw.arg in {"percent", "with_ties"})]
+        if any(not (
+            isinstance(flag, ast.Constant) and flag.value is False
+        ) for flag in flags):
+            return ""
+        return "limit"
+    if receiver.sql_bound == "singleton" and method in {"group_by", "add_columns", "with_only_columns"}:
+        return ""
+    return receiver.sql_bound
 
 
 def range_size(node: ast.Call, facts: dict[str, Fact]) -> int | None:

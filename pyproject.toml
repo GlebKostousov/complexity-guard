@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "complexity-guard"
-version = "0.6.0"
+version = "0.7.0"
 description = "Python complexity checks and an optional pre-commit hook for frontend requests in TypeScript and Svelte."
 readme = "README.md"
 requires-python = ">=3.10"

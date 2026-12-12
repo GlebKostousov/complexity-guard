@@ -76,6 +76,20 @@ await Promise.all(rows.map(row => row.id));
 rows.map(row => key(row));
 rows.forEach(row => api.identityKey(row));
 function local(send) { rows.map(row => send(row)); }
+const workers = 4;
+for (let offset = 0; offset < rows.length; offset += workers) {
+  const batch = rows.slice(offset, offset + workers);
+  await Promise.allSettled(batch.map(send));
+}
+for (let offset = 0; offset < rows.length; offset += 500) {
+  const batch = rows.slice(offset, offset + 500);
+  await Promise.allSettled(batch.map(send));
+}
+for (let offset = 0; offset < rows.length; offset += workers) {
+  const batch = rows.slice(offset, offset + workers);
+  batch.push(...rows);
+  await Promise.allSettled(batch.map(send));
+}
 """,
         },
     )
@@ -86,6 +100,8 @@ function local(send) { rows.map(row => send(row)); }
         ("4", "CGF001"),
         ("5", "CGF002"),
         ("6", "CGF002"),
+        ("20", "CGF002"),
+        ("25", "CGF002"),
     ]
 
 

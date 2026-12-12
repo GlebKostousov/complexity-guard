@@ -60,13 +60,17 @@ const rule = {
     const source = context.sourceCode;
     const groups = new Set();
 
-    function binding(node) {
+    function variableOf(node) {
       if (node?.type !== "Identifier") return undefined;
       for (let scope = source.getScope(node); scope; scope = scope.upper) {
         const variable = scope.set.get(node.name);
-        if (variable) return variable.defs[0];
+        if (variable) return variable;
       }
       return undefined;
+    }
+
+    function binding(node) {
+      return variableOf(node)?.defs[0];
     }
 
     function apiImport(node, importType) {
@@ -136,10 +140,85 @@ const rule = {
     }
 
     function reportMap(map) {
-      if (!finiteLiteral(map.callee.object)) {
-        const group = accumulation(map);
-        report(group.node, group.messageId);
-      }
+      const receiver = map.callee.object;
+      if (finiteLiteral(receiver)) return;
+      const group = accumulation(map);
+      if (group.messageId === "CGF002" && boundedSlice(receiver)) return;
+      report(group.node, group.messageId);
+    }
+
+    function positiveConstant(node) {
+      const def = binding(node);
+      const value = def?.parent?.kind === "const" ? def.node.init : node;
+      return value?.type === "Literal" &&
+        Number.isSafeInteger(value.value) &&
+        value.value > 0
+        ? value.value
+        : undefined;
+    }
+
+    function boundedSlice(receiver) {
+      const batchVariable = variableOf(receiver);
+      const batch = batchVariable?.defs[0];
+      const slice = batch?.node.init;
+      if (
+        batch?.parent?.kind !== "const" ||
+        slice?.type !== "CallExpression" ||
+        memberName(slice.callee) !== "slice" ||
+        slice.arguments.length !== 2
+      )
+        return false;
+      if (
+        batchVariable.references.some(
+          (ref) => ref.isRead() && ref.identifier !== receiver,
+        )
+      )
+        return false;
+      const [start, end] = slice.arguments;
+      if (
+        start.type !== "Identifier" ||
+        end.type !== "BinaryExpression" ||
+        end.operator !== "+" ||
+        end.left.type !== "Identifier"
+      )
+        return false;
+      const width = positiveConstant(end.right);
+      const offset = variableOf(start);
+      if (!width || width > 8 || !offset || variableOf(end.left) !== offset)
+        return false;
+      return increasingLoopCounter(offset, batch.node);
+    }
+
+    function increasingLoopCounter(offset, batch) {
+      const def = offset.defs[0];
+      const loop = def?.parent?.parent;
+      if (
+        def?.parent?.kind !== "let" ||
+        def.node.init?.type !== "Literal" ||
+        def.node.init.value !== 0 ||
+        loop?.type !== "ForStatement" ||
+        batch.range[0] < loop.body.range[0] ||
+        batch.range[1] > loop.body.range[1]
+      )
+        return false;
+      const update = loop.update;
+      const target =
+        update?.type === "UpdateExpression" && update.operator === "++"
+          ? update.argument
+          : update?.type === "AssignmentExpression" &&
+              update.operator === "+=" &&
+              positiveConstant(update.right)
+            ? update.left
+            : undefined;
+      return (
+        variableOf(target) === offset &&
+        offset.references.every(
+          (ref) =>
+            !ref.isWrite() ||
+            ref.identifier === def.node.id ||
+            ref.identifier === target,
+        )
+      );
     }
 
     function report(node, messageId) {

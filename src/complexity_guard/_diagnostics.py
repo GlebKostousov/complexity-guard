@@ -25,6 +25,13 @@ _MESSAGES = {
         "CG013": "Вложенный цикл глубины {depth}. Проверьте объём повторного обхода или укажите причину в отметке reviewed-loop",
         "CG014": "Возможна вложенность {depth}. {chain}",
         "CG015": "Сложность '{name}' с вызываемыми вложенными функциями {combined} (лимит: {limit}). Локально {local}. Вклад вложенных функций: {contributions}",
+        "CG016": "'{target}' может писать в БД на каждой итерации. Проверьте пакетную запись или перенос flush за цикл",
+        "CG017": "'{target}' загружает весь результат SELECT без видимой границы числа строк. Проверьте пагинацию или потоковое чтение",
+        "CG018": "'{target}' может блокировать цикл событий. Проверьте асинхронный API или вынесите работу в поток",
+        "CG019": "'{target}' может запускать задачи по размеру входных данных. Проверьте ограничение числа одновременно созданных задач",
+        "CG020": "'{target}' повторно обходит неизменный контейнер. Проверьте, можно ли выполнить вычисление до цикла",
+        "CG021": "'{target}' выполняет два преобразования JSON подряд. Проверьте, можно ли использовать одно",
+        "CG022": "Отметка '{target}' больше не совпадает с результатом полной проверки",
     },
     "en": {
         "CG001": "Loop nesting depth {depth} exceeds limit of {limit}. Consider replacing repeated searches with an index",
@@ -42,6 +49,13 @@ _MESSAGES = {
         "CG013": "Nested loop at depth {depth}. Check the repeated work or document the reason with a reviewed-loop comment",
         "CG014": "Possible loop nesting depth {depth}. {chain}",
         "CG015": "Function '{name}' and its called nested functions have combined complexity {combined} (limit: {limit}). Local complexity {local}. Nested contributions: {contributions}",
+        "CG016": "'{target}' can write to the database on every iteration. Consider a batch write or flushing after the loop",
+        "CG017": "'{target}' loads all SELECT results without a visible row bound. Consider pagination or streaming consumption",
+        "CG018": "'{target}' can block the event loop. Consider an async API or moving the work into a thread",
+        "CG019": "'{target}' may schedule a task per input element. Check that the number of tasks created concurrently is bounded",
+        "CG020": "'{target}' repeatedly scans an unchanged container. Consider computing the value before the loop",
+        "CG021": "'{target}' performs two consecutive JSON conversions. Check whether one is sufficient",
+        "CG022": "The '{target}' annotation no longer matches a finding in a full scan",
     },
 }
 _LOOP_LOCATION = {"ru": "Строка внешнего цикла: {line}.", "en": "Outer loop at line {line}."}

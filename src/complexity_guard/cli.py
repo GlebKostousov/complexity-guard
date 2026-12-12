@@ -202,6 +202,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Искать запросы SQLAlchemy для каждого элемента цикла (CG012).",
     )
     parser.add_argument(
+        "--check-runtime-costs", action=argparse.BooleanOptionalAction, default=None,
+        help="Предупреждать о дополнительных рисках нагрузки и устаревших отметках (CG016–CG022).",
+    )
+    parser.add_argument(
         "--format",
         choices=["text", "github", "json"],
         default="text",
@@ -330,6 +334,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         exclude=_parse_excludes_arg(args.exclude),
         fail_on=args.fail_on,
         check_n_plus_one=args.check_n_plus_one,
+        check_runtime_costs=args.check_runtime_costs,
         warn_only_performance=args.warn_only_performance,
     )
 

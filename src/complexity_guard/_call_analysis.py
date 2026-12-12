@@ -265,6 +265,10 @@ def graph_violations(
                 violation = combined_complexity(fn, graph, config)
                 if violation is not None:
                     result.append((path, violation))
+        if config.check_runtime_costs and config.call_loops == "project" and (
+            config.max_loop_depth > 0 or config.warn_loop_depth > 0
+        ):
+            result.extend(audit_call_reviews(module, graph, peaks, confirmed, config, cwd))
     if config.check_n_plus_one:
         hints = {module.index.root.scope.filename: module.sql for module in modules if module.sql is not None}
         comments = {module.index.root.scope.filename: module.suppressions or {} for module in modules}
@@ -380,6 +384,52 @@ def nested_calls(
             )
             if not config.all_call_paths:
                 break
+
+
+def audit_call_reviews(
+    module: Module, graph: Graph, peaks: Peaks, confirmed: Peaks | None, config: Config, cwd: Path,
+) -> Iterator[tuple[Path, Violation]]:
+    """Сравнить отметки со всеми кандидатами до подавления предупреждений."""
+    if not (module.reviews or module.accepted_calls):
+        return
+    used_reviews = set()
+    used_paths: dict[int, set[tuple[int, str]]] = {}
+    for fn in module.index.functions:
+        for edge in graph[fn]:
+            site = edge.site
+            line = site.line - 1
+            if not site.depth or line not in module.reviews and line not in module.accepted_calls:
+                continue
+            name = ".".join(site.target) if isinstance(site.target, tuple) else edge.target.name
+            review = module.reviews.get(line)
+            acceptance = module.accepted_calls.get(line)
+            if line in used_paths:
+                acceptance = None
+            for choice in route_choices(fn, edge, peaks, confirmed, config, None, all_paths=True):
+                if review is not None and review[0] <= site.column and review[1] == name and (
+                    choice.severity == "warning" and choice.depth <= review[2]
+                ):
+                    used_reviews.add(line)
+                if acceptance is None or acceptance.column > site.column or acceptance.name != name:
+                    continue
+                if choice.depth >= 3 and acceptance.matches(choice.depth, token := route_token(fn, edge, choice, cwd)):
+                    used_paths.setdefault(line, set()).add((choice.depth, token))
+
+    path = module.index.root.scope.filename
+    for line in module.reviews.keys() - used_reviews:
+        column, name, _ = module.reviews[line]
+        yield path, stale_call_review(config, line, column, f"reviewed-call {name}")
+    for line, acceptance in module.accepted_calls.items():
+        for depth, token in sorted(acceptance.paths - used_paths.get(line, set())):
+            label = f"accepted-call {acceptance.name} {depth}:{token}"
+            yield path, stale_call_review(config, line, acceptance.column, label)
+
+
+def stale_call_review(config: Config, line: int, column: int, target: str) -> Violation:
+    return Violation(
+        "CG022", line, column + 1, message(config.lang, "CG022", target=target),
+        target, severity="warning",
+    )
 
 
 @lru_cache(maxsize=4096)

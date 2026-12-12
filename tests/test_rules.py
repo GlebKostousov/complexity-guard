@@ -1337,3 +1337,93 @@ def test_sqlalchemy_does_not_count_fixed_queries_redis_or_finite_branches() -> N
     assert [(v.symbol, v.line) for v in diagnostics if v.code == "CG012"] == [
         ("session.execute", 14), ("session.get", 25),
     ]
+
+
+def test_runtime_sql_distinguishes_roundtrips_and_materialization() -> None:
+    diagnostics = algorithmic("""
+        from sqlalchemy import insert as make_insert, select, func
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        async def run(rows, session: AsyncSession, other):
+            stmt = make_insert(User)
+            for row in rows:
+                await session.execute(stmt, {"name": row.name})
+                await session.flush()
+                session.add(row)
+                await other.flush()
+            await session.execute(stmt, [{"name": row.name} for row in rows])
+            result = await session.execute(select(User))
+            result.scalars().unique().all()
+            (await session.scalars(select(User).limit(10))).all()
+            (await session.scalars(select(User).fetch(10))).all()
+            (await session.scalars(select(User).limit(10).limit(None))).all()
+            (await session.scalars(select(func.count(User.id)))).all()
+            (await session.scalars(select(func.count(User.id)).group_by(User.id))).all()
+            (await session.scalars(select(User))).first()
+            stream = await session.stream_scalars(select(User))
+            async for row in stream:
+                use(row)
+    """, check_runtime_costs=True)
+    findings = [(v.code, v.line, v.severity) for v in diagnostics if v.code in {"CG016", "CG017"}]
+    assert findings == [
+        ("CG016", 8, "warning"), ("CG016", 9, "warning"),
+        ("CG017", 14, "warning"), ("CG017", 17, "warning"), ("CG017", 19, "warning"),
+    ]
+
+
+def test_runtime_async_distinguishes_blocking_work_and_unbounded_task_creation() -> None:
+    diagnostics = algorithmic("""
+        import asyncio as aio
+        from subprocess import run as invoke
+        from time import sleep as pause
+        from itertools import batched
+
+        async def run(items, concurrency: int):
+            def from_thread():
+                pause(1)
+            await aio.to_thread(invoke, ["worker"])
+            invoke(["worker"])
+            await aio.gather(*(process(row) for row in items))
+            await aio.gather(process(items[0]), process(items[1]))
+            for batch in batched(items, 4):
+                await aio.gather(*(process(row) for row in batch))
+            await aio.gather(*(process(row) for row in items[:4]))
+            n_workers = min(concurrency, len(items))
+            workers = [aio.create_task(worker()) for _ in range(n_workers)]
+            for row in items:
+                await aio.create_task(process(row))
+                aio.create_task(process(row))
+            async with aio.TaskGroup() as group:
+                for row in items:
+                    group.create_task(process(row))
+            coroutines = [process(row) for row in items]
+            await aio.gather(*coroutines)
+    """, check_runtime_costs=True)
+    assert [(v.code, v.line) for v in diagnostics if v.code in {"CG018", "CG019"}] == [
+        ("CG018", 11), ("CG019", 12), ("CG019", 21), ("CG019", 24), ("CG019", 26),
+    ]
+
+
+def test_runtime_warns_about_only_known_repeated_work() -> None:
+    diagnostics = algorithmic("""
+        import json as wire
+        from json import dumps as encode
+
+        def run(rows, prices: list[int], payload, model):
+            equivalents = prices
+            for row in rows:
+                publish(sum(prices))
+            for row in rows:
+                equivalents.append(row.price)
+                publish(sum(prices))
+            for row in rows:
+                publish(max(row.price, row.discount))
+            wire.loads(encode(payload))
+            wire.dumps(model.model_dump_json())
+            encode(model.model_dump())
+            def local(encode):
+                return wire.loads(encode(payload))
+    """, check_runtime_costs=True)
+    assert [(v.code, v.line) for v in diagnostics if v.code in {"CG020", "CG021"}] == [
+        ("CG020", 8), ("CG021", 14), ("CG021", 15),
+    ]
