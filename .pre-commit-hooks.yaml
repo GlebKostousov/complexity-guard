@@ -4,3 +4,13 @@
   entry: complexity-guard
   language: python
   types: [python]
+
+- id: complexity-guard-frontend
+  name: complexity-guard (frontend)
+  description: Check HTTP calls in frontend loops and detect a self-triggering Svelte effect.
+  entry: complexity-guard-frontend
+  language: python
+  files: '\.(js|ts|svelte)$'
+  exclude: '(\.d\.ts$|\.(test|spec)\.(js|ts|svelte)$)'
+  require_serial: true
+  verbose: true

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "complexity-guard"
-version = "0.5.2"
-description = "Lightweight zero-dependency linter and pre-commit hook to guard against algorithmic complexity, deep loop nesting, excessive branching, and returns."
+version = "0.6.0"
+description = "Python complexity checks and an optional pre-commit hook for frontend requests in TypeScript and Svelte."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -41,6 +41,7 @@ dependencies = []
 
 [project.scripts]
 complexity-guard = "complexity_guard.cli:main"
+complexity-guard-frontend = "complexity_guard.frontend:main"
 
 [project.urls]
 Homepage = "https://github.com/GlebKostousov/complexity-guard"
