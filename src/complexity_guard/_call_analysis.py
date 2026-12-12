@@ -5,11 +5,13 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import hashlib
 import json
+from itertools import chain
 import os
 from pathlib import Path
 from typing import Iterator
 
 from ._call_index import AWAIT, CONSUME, Alias, Binding, Callable, Callsite, Imported, Index, LoopSite, Name, Receiver, Repository, Scope, TaskGroup
+from ._call_paths import Changes, Edge, Graph, Peak, Peaks, callable_changed, edge_changed, recursive_functions
 from ._diagnostics import AcceptedCall, Violation, message, suppressed
 from ._sql_reads import SqlFacts, sql_violations
 from .config import Config
@@ -229,157 +231,6 @@ class Resolver:
         return None
 
 
-@dataclass(frozen=True)
-class Edge:
-    site: Callsite
-    target: Callable
-    certain: bool
-    bound_receiver: bool
-    imports: tuple[tuple[Path, int], ...] = ()
-
-
-Graph = dict[Callable, list[Edge]]
-
-
-@dataclass(frozen=True)
-class Peak:
-    depth: int
-    current: Callable
-    tail: "Peak | None" = None
-    edge: Edge | None = None
-    endpoint: LoopSite | None = None
-
-    def functions(self) -> Iterator[Callable]:
-        path = self
-        while path is not None:
-            yield path.current
-            path = path.tail
-
-    def edges(self) -> Iterator[Edge]:
-        path = self
-        while path is not None and path.edge is not None:
-            yield path.edge
-            path = path.tail
-
-
-Changes = dict[Path, list[tuple[int, int]] | None]
-
-
-@dataclass
-class Search:
-    current: Callable
-    edges: Iterator[Edge]
-    peak: Peak
-    blocked: bool = False
-    needs_change: bool = False
-
-
-class Peaks:
-    """Сохранить глубину ациклических хвостов и оборвать повтор узла в пути."""
-
-    def __init__(self, graph: Graph, confirmed: bool = False, changes: Changes | None = None) -> None:
-        self.graph = graph
-        self.confirmed = confirmed
-        self.changes = changes or {}
-        self.cache: dict[tuple[Callable, bool], Peak] = {}
-
-    def local(self, fn: Callable, excluded: LoopSite | None = None) -> Peak:
-        best = Peak(0, fn)
-        for loop in fn.loops:
-            if loop is excluded:
-                continue
-            depth = loop.confirmed_depth if self.confirmed else len(loop.path)
-            if depth > best.depth:
-                best = Peak(depth, fn, endpoint=loop)
-        return best
-
-    def start(self, fn: Callable, needs_change: bool) -> Search:
-        peak = Peak(0, fn) if needs_change else self.local(fn)
-        return Search(fn, iter(self.graph[fn]), peak, needs_change=needs_change)
-
-    def remaining(self, fn: Callable, needs_change: bool, edge: Edge | None = None) -> bool:
-        return needs_change and not (
-            callable_changed(fn, self.changes) or edge is not None and edge_changed(edge, self.changes)
-        )
-
-    def deepest(
-        self, caller: Callable, target: Callable, ancestors: set[Callable] | None = None,
-        needs_change: bool = False,
-    ) -> Peak:
-        active = {caller} if ancestors is None else ancestors.copy()
-        if target in active:
-            return Peak(0, target)
-        pending = self.remaining(target, needs_change)
-        if (cached := self.cache.get((target, pending))) is not None:
-            return cached
-        stack = [(None, self.start(target, pending))]
-        active.add(target)
-        while stack:
-            incoming, step = stack[-1]
-            edge = next(step.edges, None)
-            if edge is not None:
-                child = edge.target
-                pending = self.remaining(child, step.needs_change, edge)
-                if child in active:
-                    step.blocked = True
-                elif (cached := self.cache.get((child, pending))) is not None:
-                    self.extend(step, edge, cached)
-                else:
-                    active.add(child)
-                    stack.append((edge, self.start(child, pending)))
-                continue
-            stack.pop()
-            active.remove(step.current)
-            if not step.blocked:
-                self.cache[step.current, step.needs_change] = step.peak
-            if not stack:
-                return step.peak
-            parent = stack[-1][1]
-            parent.blocked |= step.blocked
-            self.extend(parent, incoming, step.peak)
-        raise AssertionError("Search starts with a target")
-
-    def extend(self, parent: Search, edge: Edge, child: Peak) -> None:
-        candidate = self.prepend(parent.current, edge, child)
-        if candidate.depth > parent.peak.depth:
-            parent.peak = candidate
-
-    def prepend(self, fn: Callable, edge: Edge, child: Peak) -> Peak:
-        if not child.depth:
-            return Peak(0, fn)
-        here = edge.site.confirmed_depth if self.confirmed else edge.site.depth
-        return Peak(here + child.depth, fn, child, edge)
-
-    def alternative(self, caller: Callable, excluded: Peak, needs_change: bool) -> Peak:
-        """Найти лучший путь, который расходится с принятой цепочкой хотя бы в одной точке."""
-        best = Peak(0, excluded.current)
-        prefix: list[tuple[Callable, Edge]] = []
-        active = {caller}
-        branch = excluded
-        while branch is not None:
-            current, skipped = branch.current, branch.edge
-            active.add(current)
-            needs_change = self.remaining(current, needs_change)
-            candidate = Peak(0, current) if needs_change else self.local(current, excluded=branch.endpoint)
-            for edge in self.graph[current]:
-                if edge is skipped:
-                    continue
-                pending = needs_change and not edge_changed(edge, self.changes)
-                child = self.deepest(current, edge.target, active, needs_change=pending)
-                option = self.prepend(current, edge, child)
-                if option.depth > candidate.depth:
-                    candidate = option
-            for fn, edge in reversed(prefix):
-                candidate = self.prepend(fn, edge, candidate)
-            if candidate.depth > best.depth:
-                best = candidate
-            if skipped is not None:
-                prefix.append((current, skipped))
-                needs_change = needs_change and not edge_changed(skipped, self.changes)
-            branch = branch.tail
-        return best
-
-
 def graph_violations(
     modules: list[Module], config: Config, changes: Changes | None = None,
 ) -> list[tuple[Path, Violation]]:
@@ -438,26 +289,39 @@ class PathChoice:
     severity: str
 
 
-def select_path(
+def route_choices(
     fn: Callable, edge: Edge, peaks: Peaks, confirmed: Peaks | None, config: Config,
-    changes: Changes | None, excluded: PathChoice | None = None,
-) -> PathChoice | None:
+    changes: Changes | None, *, all_paths: bool = False,
+) -> Iterator[PathChoice]:
     site, target = edge.site, edge.target
     maximum, warning = config.max_loop_depth, config.warn_loop_depth
     pending = changes is not None and not (callable_changed(fn, changes) or edge_changed(edge, changes))
+    profiles = []
     if confirmed is not None and site.confirmed_depth and edge in confirmed.graph[fn] and maximum > 0:
-        proven = (
-            confirmed.alternative(fn, excluded.peak, pending) if excluded is not None and excluded.severity == "error"
-            else confirmed.deepest(fn, target, needs_change=pending)
+        profiles.append((confirmed, site.confirmed_depth, site.confirmed_loop_line, maximum + 1, "error"))
+    limits = [limit for limit in (maximum + 1 if maximum > 0 else 0, warning) if limit > 0]
+    if limits:
+        profiles.append((peaks, site.depth, site.loop_line, min(limits), "warning"))
+
+    proven = set()
+    for profile, depth, line, limit, severity in profiles:
+        minimum = max(1, limit - depth)
+        routes = (
+            profile.ranked(fn, target, minimum, pending) if all_paths
+            else (profile.deepest(fn, target, needs_change=pending),)
         )
-        depth = site.confirmed_depth + proven.depth
-        if proven.depth and depth > maximum:
-            return PathChoice(proven, depth, site.confirmed_loop_line, "error")
-    peak = peaks.deepest(fn, target, needs_change=pending) if excluded is None else peaks.alternative(fn, excluded.peak, pending)
-    depth = site.depth + peak.depth
-    if peak.depth and (0 < maximum < depth or 0 < warning <= depth):
-        return PathChoice(peak, depth, site.loop_line, "warning")
-    return None
+        for peak in routes:
+            if peak.depth < minimum:
+                continue
+            if all_paths:
+                key = tuple(peak.edges()), terminal_loop(peak)
+                if key in proven:
+                    continue
+                if severity == "error":
+                    proven.add(key)
+            yield PathChoice(peak, depth + peak.depth, line, severity)
+            if not all_paths:
+                return
 
 
 def nested_calls(
@@ -471,39 +335,51 @@ def nested_calls(
         site, target = edge.site, edge.target
         if not site.depth:
             continue
-        choice = select_path(fn, edge, peaks, confirmed, config, changes)
-        if choice is None:
-            continue
         name = ".".join(site.target) if isinstance(site.target, tuple) else target.name
-        token = route_token(fn, edge, choice, cwd) if choice.depth >= 3 else None
         acceptance = accepted.get(site.line - 1)
-        if (
-            acceptance is not None and site.line not in used_acceptances and acceptance.column <= site.column
-            and acceptance.name == name and acceptance.depth == choice.depth and acceptance.path_token == token
+        if acceptance is not None and (
+            site.line in used_acceptances or acceptance.column > site.column or acceptance.name != name
         ):
-            used_acceptances.add(site.line)
-            choice = select_path(fn, edge, peaks, confirmed, config, changes, excluded=choice)
-            if choice is None:
-                continue
-            token = route_token(fn, edge, choice, cwd) if choice.depth >= 3 else None
-        review = reviews.get(site.line - 1)
-        if (
-            choice.severity == "warning" and review is not None and site.line not in used_reviews
-            and review[0] <= site.column and review[1] == name and review[2] >= choice.depth
-        ):
-            used_reviews.add(site.line)
+            acceptance = None
+        routes = route_choices(fn, edge, peaks, confirmed, config, changes, all_paths=config.all_call_paths)
+        first = next(routes, None)
+        if first is None:
             continue
-        path = list(choice.peak.functions())
-        chain = describe_chain(fn, choice.loop_line, path, config.lang, proven=choice.severity == "error",
-                               endpoint=terminal_loop(choice.peak))
-        text = message(config.lang, "CG014", depth=choice.depth, chain=" → ".join(chain),
-                       proven=choice.severity == "error")
-        if token is not None:
-            text += f" [path={token}]"
-        yield Violation(
-            "CG014", site.line, site.column + 1, text,
-            name, choice.loop_line, choice.severity, choice.depth, tuple(chain), path_token=token,
-        )
+        first_token = route_token(fn, edge, first, cwd) if first.depth >= 3 else None
+        if not config.all_call_paths and acceptance is not None and acceptance.matches(first.depth, first_token):
+            used_acceptances.add(site.line)
+            routes = route_choices(fn, edge, peaks, confirmed, config, changes, all_paths=True)
+        else:
+            routes = chain((first,), routes)
+        review = reviews.get(site.line - 1)
+        for choice in routes:
+            token = first_token if choice is first else None
+            if choice is not first and choice.depth >= 3:
+                token = route_token(fn, edge, choice, cwd)
+            if acceptance is not None and acceptance.matches(choice.depth, token):
+                used_acceptances.add(site.line)
+                continue
+            if (
+                choice.severity == "warning" and review is not None and site.line not in used_reviews
+                and review[0] <= site.column and review[1] == name and review[2] >= choice.depth
+            ):
+                used_reviews.add(site.line)
+                if not config.all_call_paths:
+                    break
+                continue
+            path = list(choice.peak.functions())
+            route = describe_chain(fn, choice.loop_line, path, config.lang, proven=choice.severity == "error",
+                                   endpoint=terminal_loop(choice.peak))
+            text = message(config.lang, "CG014", depth=choice.depth, chain=" → ".join(route),
+                           proven=choice.severity == "error")
+            if token is not None:
+                text += f" [path={token}]"
+            yield Violation(
+                "CG014", site.line, site.column + 1, text,
+                name, choice.loop_line, choice.severity, choice.depth, tuple(route), path_token=token,
+            )
+            if not config.all_call_paths:
+                break
 
 
 @lru_cache(maxsize=4096)
@@ -531,24 +407,6 @@ def terminal_loop(peak: Peak) -> LoopSite | None:
     return peak.endpoint
 
 
-def touches(changes: Changes, path: Path, start: int, end: int) -> bool:
-    if path not in changes:
-        return False
-    ranges = changes[path]
-    return ranges is None or any(lo <= end and hi >= start for lo, hi in ranges)
-
-
-def callable_changed(fn: Callable, changes: Changes) -> bool:
-    return fn.parent is not None and touches(changes, fn.scope.filename, fn.line, fn.end_line)
-
-
-def edge_changed(edge: Edge, changes: Changes) -> bool:
-    site = edge.site
-    return touches(changes, site.scope.filename, site.line, site.line) or any(
-        touches(changes, path, line, line) for path, line in edge.imports
-    )
-
-
 def describe_chain(
     caller: Callable, loop_line: int, path: list[Callable], lang: str, *,
     proven: bool, endpoint: LoopSite | None = None,
@@ -559,48 +417,6 @@ def describe_chain(
     end_line = endpoint.line if endpoint is not None else (last.confirmed_loop_line if proven else last.loop_line)
     end = f"{word} {last.scope.filename.as_posix()}:{end_line}"
     return [start, *(f"{fn.name}()" for fn in path), end]
-
-
-def recursive_functions(graph: Graph) -> set[Callable]:
-    """Найти циклические компоненты без рекурсии самого анализатора."""
-    predecessors = {fn: [] for fn in graph}
-    for fn, edges in graph.items():
-        for edge in edges:
-            predecessors[edge.target].append(fn)
-    visited = set()
-    finished = []
-    for fn in graph:
-        if fn in visited:
-            continue
-        visited.add(fn)
-        stack = [(fn, iter(graph[fn]))]
-        while stack:
-            current, edges = stack[-1]
-            edge = next(edges, None)
-            if edge is None:
-                finished.append(current)
-                stack.pop()
-            elif edge.target not in visited:
-                visited.add(edge.target)
-                stack.append((edge.target, iter(graph[edge.target])))
-    visited.clear()
-    result = set()
-    for fn in reversed(finished):
-        if fn in visited:
-            continue
-        component = {fn}
-        stack = [fn]
-        visited.add(fn)
-        while stack:
-            current = stack.pop()
-            for parent in predecessors[current]:
-                if parent not in visited:
-                    visited.add(parent)
-                    component.add(parent)
-                    stack.append(parent)
-        if len(component) > 1 or fn in predecessors[fn]:
-            result.update(component)
-    return result
 
 
 def combined_complexity(fn: Callable, graph: Graph, config: Config) -> Violation | None:

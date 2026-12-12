@@ -9,7 +9,8 @@ import subprocess
 import sys
 from typing import Callable
 
-from ._call_analysis import Changes, Module, graph_violations
+from ._call_analysis import Module, graph_violations
+from ._call_paths import Changes
 from ._call_index import Imported, Name
 from ._diagnostics import Violation
 from .checker import _inspect, check_files

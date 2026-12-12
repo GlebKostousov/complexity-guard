@@ -116,6 +116,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Блокировать подтверждённое превышение глубины циклов через вызовы (CG014).",
     )
     parser.add_argument(
+        "--all-call-paths", action=argparse.BooleanOptionalAction, default=None,
+        help="Вывести все непринятые маршруты CG014 для каждого вызова.",
+    )
+    parser.add_argument(
         "--max-combined-complexity", type=int, default=None,
         help="Лимит сложности функции и вызываемых вложенных функций (CG015, 0 отключает).",
     )
@@ -313,6 +317,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         max_combined_complexity=args.max_combined_complexity,
         call_loops=args.call_loops,
         block_call_depth=args.block_call_depth,
+        all_call_paths=args.all_call_paths,
         block_combined_complexity=args.block_combined_complexity,
         max_branches=args.max_branches,
         max_returns=args.max_returns,

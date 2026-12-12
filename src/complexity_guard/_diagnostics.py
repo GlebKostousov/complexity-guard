@@ -69,6 +69,11 @@ _ACCEPTED_CALL = re.compile(
     r"^#\s*complexity-guard:\s*accepted-call\s+([\w.]+|<lambda>)\s+"
     r"depth=([1-9][0-9]{0,5})\s+path=([0-9a-f]{20})\s+[-–—]\s+(.+)$"
 )
+_PATH_ITEM = r"[1-9][0-9]{0,5}:[0-9a-f]{20}"
+_ACCEPTED_PATHS = re.compile(
+    r"^#\s*complexity-guard:\s*accepted-call\s+([\w.]+|<lambda>)\s+"
+    rf"paths=({_PATH_ITEM}(?:,{_PATH_ITEM})*)\s+[-–—]\s+(.+)$"
+)
 _REASON_WORD = re.compile(r"[^\W\d_]{3,}")
 _PLACEHOLDERS = frozenset({
     "todo", "tbd", "fixme", "reason", "reviewed", "loop", "ok", "okay", "yes", "just",
@@ -81,12 +86,14 @@ _PLACEHOLDERS = frozenset({
 
 @dataclass(frozen=True)
 class AcceptedCall:
-    """Решение по одному вызову, одной глубине и одному маршруту."""
+    """Проверенные маршруты одного вызова."""
 
     column: int
     name: str
-    depth: int
-    path_token: str
+    paths: frozenset[tuple[int, str]]
+
+    def matches(self, depth: int, token: str | None) -> bool:
+        return token is not None and (depth, token) in self.paths
 
 
 @dataclass(frozen=True)
@@ -148,11 +155,27 @@ def parse_comments(
             if lines and line < len(lines) and column == len(lines[line]) - len(lines[line].lstrip()):
                 if (match := _REVIEWED_CALL.fullmatch(token.string)) and meaningful_reason(match[3]):
                     reviewed_calls[line] = column, match[1], int(match[2])
-                if (match := _ACCEPTED_CALL.fullmatch(token.string)) and int(match[2]) >= 3 and meaningful_reason(match[4]):
-                    accepted_calls[line] = AcceptedCall(column, match[1], int(match[2]), match[3])
+                if entry := parse_accepted_call(token.string, column):
+                    accepted_calls[line] = entry
     except (tokenize.TokenError, SyntaxError):
         pass
     return suppressions, reviewed, reviewed_calls, accepted_calls
+
+
+def parse_accepted_call(comment: str, column: int) -> AcceptedCall | None:
+    if match := _ACCEPTED_CALL.fullmatch(comment):
+        name, depth, token, reason = match.groups()
+        items = [(int(depth), token)]
+    elif match := _ACCEPTED_PATHS.fullmatch(comment):
+        name, paths, reason = match.groups()
+        pairs = (item.split(":", 1) for item in paths.split(","))
+        items = [(int(depth), token) for depth, token in pairs]
+    else:
+        return None
+    reviewed = frozenset(items)
+    if len(reviewed) == len(items) and all(depth >= 3 for depth, _ in items) and meaningful_reason(reason):
+        return AcceptedCall(column, name, reviewed)
+    return None
 
 
 def meaningful_reason(reason: str) -> bool:

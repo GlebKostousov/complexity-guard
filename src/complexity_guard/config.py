@@ -36,6 +36,7 @@ _BOOL_FIELDS = (
     "check_n_plus_one",
     "warn_only_performance",
     "block_call_depth",
+    "all_call_paths",
     "block_combined_complexity",
 )
 _BOOL_MAP = {"true": True, "false": False}
@@ -64,6 +65,7 @@ class Config:
     call_loops: str = "off"
     max_combined_complexity: int = 0
     block_call_depth: bool = False
+    all_call_paths: bool = False
     block_combined_complexity: bool = False
 
     def apply_strict_mode(self) -> None:
@@ -233,6 +235,7 @@ def get_config(
     call_loops: str | None = None,
     max_combined_complexity: int | None = None,
     block_call_depth: bool | None = None,
+    all_call_paths: bool | None = None,
     block_combined_complexity: bool | None = None,
 ) -> Config:
     """Собери итоговую конфигурацию с приоритетом CLI-флагов над pyproject.toml."""
@@ -247,6 +250,7 @@ def get_config(
         "max_complexity": max_complexity,
         "max_combined_complexity": max_combined_complexity,
         "block_call_depth": block_call_depth,
+        "all_call_paths": all_call_paths,
         "block_combined_complexity": block_combined_complexity,
         "call_loops": call_loops,
         "max_branches": max_branches,

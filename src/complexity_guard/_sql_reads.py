@@ -10,7 +10,7 @@ from ._call_index import AWAIT, Callable, Callsite, path_of
 from ._diagnostics import Violation, display, message
 
 if TYPE_CHECKING:
-    from ._call_analysis import Edge, Graph
+    from ._call_paths import Edge, Graph
     from ._flow import FlowVisitor
 
 _STATEMENTS = {"execute", "scalar", "scalars", "stream", "stream_scalars"}

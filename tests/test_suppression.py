@@ -380,3 +380,37 @@ def update(batches):
     )
     remaining, = [v for v in check_source(annotated, config) if v.code == "CG014"]
     assert remaining.path_token == findings[0].path_token
+
+
+
+def test_accepted_paths_cannot_accept_two_invocations_from_the_same_line() -> None:
+    from complexity_guard.config import Config
+
+    source = """
+def lookup(rows):
+    for row in rows:
+        for cell in row:
+            process(cell)
+def update(batches):
+    for batch in batches:
+        consume(lookup(batch), lookup(batch))
+"""
+    config = Config(call_loops="file", block_call_depth=True, all_call_paths=True)
+
+    def find(text):
+        return [v for v in check_source(text, config) if v.code == "CG014"]
+
+    first, second = find(source)
+    tested = f"3:{first.path_token},3:{second.path_token}"
+
+    def annotated(paths):
+        return source.replace(
+            "        consume(",
+            f"        # complexity-guard: accepted-call lookup paths={paths} — справочник имеет ограниченный размер\n"
+            "        consume(",
+        )
+
+    remaining, = find(annotated(tested))
+    assert remaining.path_token == second.path_token
+    for invalid in (f"2:{first.path_token},3:{second.path_token}", f"3:{first.path_token},3:{first.path_token}", f"3:{first.path_token},bad"):
+        assert [v.path_token for v in find(annotated(invalid))] == [first.path_token, second.path_token]

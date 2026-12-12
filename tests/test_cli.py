@@ -466,3 +466,77 @@ def test_staged_reports_changed_route_when_an_equal_old_route_was_accepted(tmp_p
     assert added["depth"] == original["depth"] == 3
     assert added["path_token"] != original["path_token"]
     assert added["call_chain"][-1].endswith("new_worker.py:3")
+
+
+
+def test_all_call_paths_set_in_project_and_staged_preserves_new_routes(tmp_path, monkeypatch, capsys) -> None:
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    def loops(name):
+        return f"def {name}(rows):\n    for row in rows:\n        for cell in row:\n            use(cell)\n\n"
+
+    def report(mode, all_paths=False, paths=("caller.py",)):
+        extra = ["--all-call-paths"] if all_paths else []
+        run(["--block-call-depth", "--format=json", f"--call-loops={mode}", *extra, *paths])
+        return [
+            row for row in json.loads(capsys.readouterr().out)
+            if row["code"] == "CG014" and row["symbol"] == "wrap"
+        ]
+
+    monkeypatch.chdir(tmp_path)
+    git("init")
+    worker = tmp_path / "worker.py"
+    source = "".join(loops(name) for name in ("short", "deep", "future"))
+    worker.write_text(source, encoding="utf-8")
+    caller = tmp_path / "caller.py"
+    base = (
+        "from worker import deep, future, short\n"
+        "def wrap(rows):\n"
+        "    short(rows)\n"
+        "    for layer in rows:\n"
+        "        deep(layer)\n"
+        "def handle(batches):\n"
+        "    for batch in batches:\n"
+        "        wrap(batch)\n"
+    )
+    caller.write_text(base, encoding="utf-8")
+    git("add", ".")
+    findings = report("project", all_paths=True, paths=("caller.py", "worker.py"))
+    assert [row["depth"] for row in findings] == [4, 3, 3]
+    assert len({row["path_token"] for row in findings}) == 3
+    assert {row["severity"] for row in findings} == {"error"}
+    assert report("project", paths=("caller.py", "worker.py")) == findings[:1]
+    staged = report("staged", all_paths=True)
+    assert {row["path_token"] for row in staged} == {row["path_token"] for row in findings}
+
+    tested = ",".join(f"{row['depth']}:{row['path_token']}" for row in findings)
+    accepted = base.replace(
+        "        wrap(batch)",
+        f"        # complexity-guard: accepted-call wrap paths={tested} — оба маршрута проверяют фиксированные справочники\n"
+        "        wrap(batch)",
+    )
+    caller.write_text(accepted, encoding="utf-8")
+    git("add", "caller.py")
+    assert report("project", all_paths=True, paths=("caller.py", "worker.py")) == []
+    assert report("staged", all_paths=True) == []
+    git("-c", "user.name=Tests", "-c", "user.email=tests@example.invalid", "commit", "-m", "fixture")
+
+    worker.write_text(
+        source.replace("\ndef deep", "    for extra in rows:\n        for item in extra:\n            use(item)\n\ndef deep", 1),
+        encoding="utf-8",
+    )
+    git("add", "worker.py")
+    new_loop, = report("staged", all_paths=True, paths=("worker.py",))
+    assert new_loop["depth"] == 3 and new_loop["path_token"] not in tested
+
+    caller.write_text(accepted.replace("    short(rows)\n", "    short(rows)\n    future(rows)\n"), encoding="utf-8")
+    git("add", "caller.py")
+    for mode in ("project", "staged"):
+        new_routes = report(mode, all_paths=True, paths=("caller.py", "worker.py"))
+        assert len(new_routes) == 2
+        assert {row["depth"] for row in new_routes} == {3}
+        assert any("future()" in row["call_chain"] for row in new_routes)
+        assert any(row["path_token"] == new_loop["path_token"] for row in new_routes)
