@@ -300,7 +300,7 @@ def severity(kind: str) -> str:
 
 
 def _inspect(source: str, config: Config, filename: Path) -> tuple[list[Violation], Module | None]:
-    suppressions, reviewed, reviewed_calls = parse_comments(
+    suppressions, reviewed, reviewed_calls, accepted_calls = parse_comments(
         source, config.warn_loop_depth > 0, config.call_loops != "off",
     )
     try:
@@ -323,8 +323,9 @@ def _inspect(source: str, config: Config, filename: Path) -> tuple[list[Violatio
             Index(
                 filename, tree, config.max_combined_complexity > 0, "asyncio" in source,
                 checker.sql.repositories if checker.sql is not None else None,
+                track_loop_paths=config.call_loops != "off",
             ),
-            reviewed_calls, checker.sql, suppressions,
+            reviewed_calls, checker.sql, suppressions, accepted_calls,
         )
     return checker.violations, module
 

@@ -1,6 +1,8 @@
 """Статическая сводка определений, областей и мест вызова одного файла."""
 
 import ast
+from collections import Counter
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -77,6 +79,13 @@ class Receiver:
     members: Scope
 
 
+@dataclass(frozen=True)
+class LoopSite:
+    line: int
+    path: tuple[str, ...]
+    confirmed_depth: int
+
+
 @dataclass(eq=False)
 class Callable:
     name: str
@@ -97,6 +106,8 @@ class Callable:
     positionals: tuple[str, ...] = ()
     classmethod: bool = False
     staticmethod: bool = False
+    qualified_name: str = ""
+    loops: list[LoopSite] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -114,6 +125,8 @@ class Callsite:
     confirmed_depth: int = 0
     confirmed_loop_line: int | None = None
     certain: bool = True
+    identity: str = ""
+    loop_path: tuple[str, ...] = ()
 
 
 class Index(ast.NodeVisitor):
@@ -122,10 +135,15 @@ class Index(ast.NodeVisitor):
     def __init__(
         self, path: Path, tree: ast.Module, combined: bool, scan_asyncio: bool = False,
         repositories: dict[tuple[int, int], Name] | None = None,
+        track_loop_paths: bool = False,
     ) -> None:
         self.scope = Scope(None, path)
         self.root = self.current = Callable("<module>", 1, 0, self.scope)
         self.functions = [self.root]
+        self.track_loop_paths = track_loop_paths
+        self.namespace = ()
+        self.loop_path = ()
+        self.identities: Counter[str] = Counter()
         self.imports: list[Imported] = []
         self.depth = 0
         self.outer_loop: int | None = None
@@ -249,6 +267,8 @@ class Index(ast.NodeVisitor):
         for expr in [*node.decorator_list, *node.bases, *node.keywords]:
             self.visit(expr)
         scope = self.scope
+        namespace = self.namespace
+        self.namespace = (*namespace, node.name)
         members = Scope(scope, scope.filename, conditional=scope.conditional)
         scope.bind(node.name, members if not node.decorator_list else None, node.lineno)
         self.scope = members
@@ -258,6 +278,7 @@ class Index(ast.NodeVisitor):
             else:
                 self.visit(statement)
         self.scope = scope
+        self.namespace = namespace
 
     def declare(self, node: ast.FunctionDef | ast.AsyncFunctionDef, members: Scope | None = None) -> None:
         function = self.function(node, members)
@@ -277,6 +298,7 @@ class Index(ast.NodeVisitor):
             self.visit(expr)
         previous = self.scope, self.current, self.depth, self.outer_loop, self.guards
         confirmed = self.confirmed_depth, self.confirmed_outer
+        identity = self.namespace, self.loop_path, self.identities
         parent = self.scope if members is None else members.parent
         self.scope = Scope(parent, self.scope.filename)
         name = "<lambda>" if isinstance(node, ast.Lambda) else node.name
@@ -284,6 +306,11 @@ class Index(ast.NodeVisitor):
             name, node.lineno, node.col_offset, self.scope, previous[1], isinstance(node, ast.AsyncFunctionDef),
         )
         self.functions.append(function)
+        self.namespace = (*self.namespace, name)
+        function.qualified_name = ".".join(self.namespace)
+        if isinstance(node, ast.Lambda) and self.track_loop_paths:
+            function.qualified_name += self.identity("lambda", ast.dump(node, include_attributes=False))
+        self.loop_path, self.identities = (), Counter()
         positional = [*node.args.posonlyargs, *node.args.args]
         arguments = [*positional, *node.args.kwonlyargs]
         arguments.extend(arg for arg in (node.args.vararg, node.args.kwarg) if arg is not None)
@@ -315,6 +342,7 @@ class Index(ast.NodeVisitor):
                     members.bind(name[1])
         self.scope, self.current, self.depth, self.outer_loop, self.guards = previous
         self.confirmed_depth, self.confirmed_outer = confirmed
+        self.namespace, self.loop_path, self.identities = identity
         return function
 
     def visit_For(self, node: ast.For) -> None:
@@ -329,24 +357,32 @@ class Index(ast.NodeVisitor):
 
     def loop(self, node: ast.For | ast.AsyncFor | ast.While, test: ast.expr | None = None) -> None:
         previous = self.outer_loop
+        loop_path = self.loop_path
         confirmed = self.confirmed_depth, self.confirmed_outer
         self.depth += 1
         self.outer_loop = self.outer_loop or node.lineno
         if self.depth > self.current.loop_depth:
             self.current.loop_depth, self.current.loop_line = self.depth, node.lineno
         permanent = isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value is True
-        if not permanent and not self.scope.conditional:
+        counts = not permanent and not self.scope.conditional
+        if counts:
             self.confirmed_depth += 1
             self.confirmed_outer = self.confirmed_outer or node.lineno
             if self.confirmed_depth > self.current.confirmed_depth:
                 self.current.confirmed_depth = self.confirmed_depth
                 self.current.confirmed_loop_line = node.lineno
+        if self.track_loop_paths:
+            expressions = [node.test] if isinstance(node, ast.While) else [node.target, node.iter]
+            signature = type(node).__name__ + "".join(ast.dump(expr, include_attributes=False) for expr in expressions)
+            self.loop_path = (*loop_path, self.identity("loop", signature))
+            self.current.loops.append(LoopSite(node.lineno, self.loop_path, self.confirmed_depth if counts else 0))
         if test is not None:
             self.visit(test)
         for statement in node.body:
             self.visit(statement)
         self.depth -= 1
         self.outer_loop = previous
+        self.loop_path = loop_path
         self.confirmed_depth, self.confirmed_outer = confirmed
         self.visit_alternative(node.orelse)
 
@@ -418,14 +454,21 @@ class Index(ast.NodeVisitor):
         else:
             self.visit(node)
 
+    def identity(self, category: str, signature: str) -> str:
+        value = hashlib.blake2s(f"{category}:{signature}".encode(), digest_size=10).hexdigest()
+        self.identities[value] += 1
+        return f"{value}:{self.identities[value]}"
+
     def record(
         self, node: ast.AST, target: Name | Callable | Repository, use: int,
         from_object: bool = False, scheduled: Scheduled | None = None,
     ) -> None:
+        identity = self.identity("call", ast.dump(node, include_attributes=False)) if self.track_loop_paths else ""
         self.current.calls.append(Callsite(
             target, self.scope, node.lineno, node.col_offset, self.depth, self.outer_loop,
             use, from_object, self.guards if use != NORMAL else (), scheduled,
             self.confirmed_depth, self.confirmed_outer, not self.scope.conditional,
+            identity, self.loop_path,
         ))
 
     def comprehension(self, node: ast.AST, eager: bool = True) -> None:

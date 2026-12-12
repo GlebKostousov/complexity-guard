@@ -360,3 +360,109 @@ def test_staged_checks_changed_functions_and_imports_not_old_debt(tmp_path, monk
     untracked.write_text(original + "\nfor group in groups:\n    nested(group)\n", encoding="utf-8")
     assert run(args + [str(untracked)]) == 1
     assert [(v["code"], v["severity"]) for v in json.loads(capsys.readouterr().out)] == [("CG014", "error")]
+
+
+
+def test_accepted_call_token_survives_line_moves_and_git_index(tmp_path, monkeypatch, capsys) -> None:
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    git("init")
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "def lookup(rows):\n"
+        "    for row in rows:\n"
+        "        for cell in row:\n"
+        "            use(cell)\n",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "from worker import lookup\n"
+        "def handle(batches):\n"
+        "    for batch in batches:\n"
+        "        lookup(batch)\n",
+        encoding="utf-8",
+    )
+    args = ["--block-call-depth", "--format=json"]
+    git("add", ".")
+    assert run(args + ["--call-loops=project", "caller.py", "worker.py"]) == 1
+    original, = json.loads(capsys.readouterr().out)
+    path_token = original["path_token"]
+    assert run(args + ["--call-loops=staged", str(caller)]) == 1
+    staged, = json.loads(capsys.readouterr().out)
+    assert staged["path_token"] == path_token
+
+    worker.write_text("\n\n" + worker.read_text(encoding="utf-8"), encoding="utf-8")
+    text = "\n\n" + caller.read_text(encoding="utf-8")
+    caller.write_text(text, encoding="utf-8")
+    assert run(args + ["--call-loops=project", str(caller), str(worker)]) == 1
+    moved, = json.loads(capsys.readouterr().out)
+    assert (moved["path_token"], moved["line"]) == (path_token, original["line"] + 2)
+
+    caller.write_text(
+        text.replace(
+            "        lookup(batch)",
+            f"        # complexity-guard: accepted-call lookup depth=3 path={path_token} — входные данные ограничены схемой доставки\n"
+            "        lookup(batch)",
+        ),
+        encoding="utf-8",
+    )
+    git("add", ".")
+    assert run(args + ["--call-loops=project", "caller.py", "worker.py"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert run(args + ["--call-loops=staged", "caller.py"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
+
+
+def test_staged_reports_changed_route_when_an_equal_old_route_was_accepted(tmp_path, monkeypatch, capsys) -> None:
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    git("init")
+    body = "def lookup(rows):\n    for row in rows:\n        for cell in row:\n            use(cell)\n"
+    old = tmp_path / "old_worker.py"
+    old.write_text(body, encoding="utf-8")
+    new = tmp_path / "new_worker.py"
+    new.write_text("def lookup(rows):\n    pass\n", encoding="utf-8")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "from old_worker import lookup as old_lookup\n"
+        "from new_worker import lookup as new_lookup\n"
+        "def wrap(rows):\n"
+        "    old_lookup(rows)\n"
+        "    new_lookup(rows)\n"
+        "def handle(batches):\n"
+        "    for batch in batches:\n"
+        "        wrap(batch)\n",
+        encoding="utf-8",
+    )
+    flags = ["--block-call-depth", "--format=json"]
+    assert run(flags + ["--call-loops=project", "."]) == 1
+    original, = json.loads(capsys.readouterr().out)
+    caller.write_text(
+        caller.read_text(encoding="utf-8").replace(
+            "        wrap(batch)",
+            f"        # complexity-guard: accepted-call wrap depth=3 path={original['path_token']} — исходная ветка обрабатывает фиксированный справочник\n"
+            "        wrap(batch)",
+        ),
+        encoding="utf-8",
+    )
+    git("add", ".")
+    git("-c", "user.name=Tests", "-c", "user.email=tests@example.invalid", "commit", "-m", "fixture")
+    new.write_text(body, encoding="utf-8")
+    git("add", "new_worker.py")
+
+    assert run(flags + ["--call-loops=staged", "new_worker.py"]) == 1
+    added, = json.loads(capsys.readouterr().out)
+    assert added["depth"] == original["depth"] == 3
+    assert added["path_token"] != original["path_token"]
+    assert added["call_chain"][-1].endswith("new_worker.py:3")

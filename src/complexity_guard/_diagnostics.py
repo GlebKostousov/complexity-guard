@@ -65,6 +65,10 @@ _REVIEWED_LOOP = re.compile(r"^#\s*complexity-guard:\s*reviewed-loop\s+[-–—]
 _REVIEWED_CALL = re.compile(
     r"^#\s*complexity-guard:\s*reviewed-call\s+([\w.]+|<lambda>)\s+depth=([0-9]{1,6})\s+[-–—]\s+(.+)$"
 )
+_ACCEPTED_CALL = re.compile(
+    r"^#\s*complexity-guard:\s*accepted-call\s+([\w.]+|<lambda>)\s+"
+    r"depth=([1-9][0-9]{0,5})\s+path=([0-9a-f]{20})\s+[-–—]\s+(.+)$"
+)
 _REASON_WORD = re.compile(r"[^\W\d_]{3,}")
 _PLACEHOLDERS = frozenset({
     "todo", "tbd", "fixme", "reason", "reviewed", "loop", "ok", "okay", "yes", "just",
@@ -73,6 +77,16 @@ _PLACEHOLDERS = frozenset({
     "нужно", "надо", "необходимо", "потом", "пока", "так", "это", "просто", "почему",
     "потому", "что", "цикл", "вложенный", "отключить", "предупреждение", "шум", "лишний",
 })
+
+
+@dataclass(frozen=True)
+class AcceptedCall:
+    """Решение по одному вызову, одной глубине и одному маршруту."""
+
+    column: int
+    name: str
+    depth: int
+    path_token: str
 
 
 @dataclass(frozen=True)
@@ -89,6 +103,7 @@ class Violation:
     depth: int | None = None
     call_chain: tuple[str, ...] = ()
     reason: str | None = None
+    path_token: str | None = None
 
     def format(self, file_path: str | Path) -> str:
         prefix = "warning: " if self.severity == "warning" else ""
@@ -103,17 +118,19 @@ def display(node: ast.AST) -> str:
 
 def parse_comments(
     source: str, review_loops: bool, review_calls: bool = False,
-) -> tuple[dict[int, set[str]], dict[int, int], dict[int, tuple[int, str, int]]]:
+) -> tuple[dict[int, set[str]], dict[int, int], dict[int, tuple[int, str, int]], dict[int, AcceptedCall]]:
     """Собрать noqa и отметки проверки из комментариев."""
     suppressions: dict[int, set[str]] = {}
     reviewed: dict[int, int] = {}
     reviewed_calls: dict[int, tuple[int, str, int]] = {}
+    accepted_calls: dict[int, AcceptedCall] = {}
+    call_comments = review_calls and ("reviewed-call" in source or "accepted-call" in source)
     if (
         "noqa" not in source.lower() and not (review_loops and "reviewed-loop" in source)
-        and not (review_calls and "reviewed-call" in source)
+        and not call_comments
     ):
-        return suppressions, reviewed, reviewed_calls
-    lines = source.splitlines() if review_calls and "reviewed-call" in source else []
+        return suppressions, reviewed, reviewed_calls, accepted_calls
+    lines = source.splitlines() if call_comments else []
     try:
         for token in tokenize.generate_tokens(StringIO(source).readline):
             if token.type != tokenize.COMMENT:
@@ -131,9 +148,11 @@ def parse_comments(
             if lines and line < len(lines) and column == len(lines[line]) - len(lines[line].lstrip()):
                 if (match := _REVIEWED_CALL.fullmatch(token.string)) and meaningful_reason(match[3]):
                     reviewed_calls[line] = column, match[1], int(match[2])
+                if (match := _ACCEPTED_CALL.fullmatch(token.string)) and int(match[2]) >= 3 and meaningful_reason(match[4]):
+                    accepted_calls[line] = AcceptedCall(column, match[1], int(match[2]), match[3])
     except (tokenize.TokenError, SyntaxError):
         pass
-    return suppressions, reviewed, reviewed_calls
+    return suppressions, reviewed, reviewed_calls, accepted_calls
 
 
 def meaningful_reason(reason: str) -> bool:

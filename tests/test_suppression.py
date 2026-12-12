@@ -253,3 +253,130 @@ def orders(batches):
     assert [(v.code, v.line, v.depth) for v in violations if v.code in {"CG013", "CG014"}] == [
         ("CG014", 10, 2), ("CG014", 12, 2), ("CG014", 14, 2), ("CG013", 15, None), ("CG014", 17, 3),
     ]
+
+
+
+def test_accepted_call_requires_exact_depth_name_path_and_reason() -> None:
+    from complexity_guard.config import Config
+
+    source = """
+def lookup(rows):
+    for row in rows:
+        for cell in row:
+            process(cell)
+def update(batches):
+    for batch in batches:
+        lookup(batch)
+def local(loop_values):
+    for outer in loop_values:
+        for middle in outer:
+            for inner in middle:
+                process(inner)
+"""
+    config = Config(call_loops="file", block_call_depth=True)
+
+    def diagnoses(text):
+        return [v for v in check_source(text, config) if v.code in {"CG001", "CG014"}]
+
+    finding = next(v for v in diagnoses(source) if v.code == "CG014")
+    assert finding.severity == "error" and finding.depth == 3 and finding.path_token
+    suffix = "работаем только с заранее выделенной коллекцией малых справочников"
+    accepted = f"accepted-call lookup depth=3 path={finding.path_token} — {suffix}"
+
+    def annotated(mark):
+        return source.replace("        lookup(batch)", f"        # complexity-guard: {mark}\n        lookup(batch)")
+
+    assert [v.code for v in diagnoses(annotated(accepted))] == ["CG001"]
+    for invalid in (
+        accepted.replace("lookup", "different"),
+        accepted.replace("depth=3", "depth=4"),
+        accepted.replace("depth=3", "depth=2"),
+        accepted.replace(f"path={finding.path_token} ", ""),
+        accepted.replace(finding.path_token, "0" * 20),
+        accepted.replace(suffix, "проверено"),
+        accepted.replace(suffix, ""),
+    ):
+        assert [v.code for v in diagnoses(annotated(invalid))] == ["CG014", "CG001"]
+
+    warning_config = Config(call_loops="file")
+    warning = next(v for v in check_source(source, warning_config) if v.code == "CG014")
+    marked_warning = accepted.replace(finding.path_token, warning.path_token)
+    assert not any(v.code == "CG014" for v in check_source(annotated(marked_warning), warning_config))
+    assert next(v for v in diagnoses(annotated(marked_warning)) if v.code == "CG014").severity == "error"
+
+
+def test_accepted_call_reports_a_new_route_at_the_same_depth() -> None:
+    from complexity_guard.config import Config
+
+    source = """
+def lookup(rows):
+    for row in rows:
+        for cell in row:
+            process(cell)
+
+def wrap(rows):
+    lookup(rows)
+
+def update(batches):
+    for batch in batches:
+        wrap(batch)
+"""
+    config = Config(call_loops="file", block_call_depth=True)
+
+    def calls(text):
+        return [v for v in check_source(text, config) if v.code == "CG014"]
+
+    finding, = calls(source)
+    accepted = source.replace(
+        "        wrap(batch)",
+        f"        # complexity-guard: accepted-call wrap depth=3 path={finding.path_token} — каталог заранее ограничен договором\n"
+        "        wrap(batch)",
+    )
+    assert not calls(accepted)
+
+    second_loop = accepted.replace(
+        "            process(cell)",
+        "            process(cell)\n"
+        "    for alternate in rows:\n"
+        "        for value in alternate:\n"
+        "            process(value)",
+    )
+    alternative, = calls(second_loop)
+    assert (alternative.depth, alternative.severity) == (3, "error")
+    assert alternative.path_token != finding.path_token
+    assert alternative.call_chain[-1] == "Loop <string>:7"
+
+    second_call = accepted.replace("    lookup(rows)\n", "    lookup(rows)\n    other_lookup(rows)\n")
+    second_call += source[source.index("def lookup"):source.index("def wrap")].replace("def lookup", "def other_lookup")
+    alternative, = calls(second_call)
+    assert (alternative.depth, alternative.severity) == (3, "error")
+    assert "other_lookup()" in alternative.call_chain
+
+
+def test_accepted_call_in_comprehension_matches_one_of_two_calls_on_same_line() -> None:
+    from complexity_guard.config import Config
+
+    source = """
+def lookup(rows):
+    for row in rows:
+        for cell in row:
+            process(cell)
+
+def update(batches):
+    for batch in batches:
+        results = [
+            (lookup(batch), lookup(batch))
+            for _ in steps
+        ]
+"""
+    config = Config(call_loops="file", block_call_depth=True)
+    findings = [v for v in check_source(source, config) if v.code == "CG014"]
+    assert len(findings) == 2 and findings[0].line == findings[1].line
+    assert findings[0].path_token != findings[1].path_token
+    annotated = source.replace(
+        "            (lookup(batch), lookup(batch))",
+        f"            # complexity-guard: accepted-call lookup depth=3 path={findings[1].path_token} — размер входного справочника ограничен\n"
+        "            (lookup(batch), lookup(batch))",
+    )
+    remaining, = [v for v in check_source(annotated, config) if v.code == "CG014"]
+    assert remaining.path_token == findings[0].path_token

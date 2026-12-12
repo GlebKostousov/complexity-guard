@@ -234,6 +234,7 @@ def _output_json(violations: list[tuple[Path, Violation]]) -> None:
             **({"depth": v.depth} if v.depth is not None else {}),
             **({"call_chain": v.call_chain} if v.call_chain else {}),
             **({"reason": v.reason} if v.reason is not None else {}),
+            **({"path_token": v.path_token} if v.path_token is not None else {}),
         }
         for p, v in violations
     ]
