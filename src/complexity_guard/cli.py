@@ -160,7 +160,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--lang",
         choices=["ru", "en"],
         default=None,
-        help="Язык сообщений об ошибках и сводки (ru или en, по умолчанию ru).",
+        help="Язык сообщений и сводки (ru или en, по умолчанию en).",
+    )
+    parser.add_argument(
+        "--fail-on", choices=("error", "warning"), default=None,
+        help="Порог ненулевого кода возврата (по умолчанию error).",
+    )
+    parser.add_argument(
+        "--warn-only-performance", action=argparse.BooleanOptionalAction, default=None,
+        help="Выводить результаты CG005–CG012 как предупреждения.",
+    )
+    parser.add_argument(
+        "--check-n-plus-one", action=argparse.BooleanOptionalAction, default=None,
+        help="Искать запросы SQLAlchemy для каждого элемента цикла (CG012).",
     )
     parser.add_argument(
         "--format",
@@ -203,6 +215,8 @@ def _output_json(violations: list[tuple[Path, Violation]]) -> None:
             "code": v.code,
             "message": v.message,
             "symbol": v.symbol,
+            "severity": v.severity,
+            "loop_line": v.loop_line,
         }
         for p, v in violations
     ]
@@ -212,7 +226,13 @@ def _output_json(violations: list[tuple[Path, Violation]]) -> None:
 def _output_github(violations: list[tuple[Path, Violation]]) -> None:
     """Выведи нарушения в формате GitHub Actions workflow commands."""
     for p, v in violations:
-        sys.stdout.write(f"::error file={p},line={v.line},col={v.column}::{v.code} {v.message}\n")
+        path = _github_escape(str(p)).replace(",", "%2C").replace(":", "%3A")
+        message = _github_escape(v.message)
+        sys.stdout.write(f"::{v.severity} file={path},line={v.line},col={v.column}::{v.code} {message}\n")
+
+
+def _github_escape(value: str) -> str:
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def _output_summary(violations: list[tuple[Path, Violation]], files_count: int, lang: str) -> None:
@@ -280,12 +300,15 @@ def run(argv: Sequence[str] | None = None) -> int:
         strict=args.strict,
         lang=args.lang,
         exclude=_parse_excludes_arg(args.exclude),
+        fail_on=args.fail_on,
+        check_n_plus_one=args.check_n_plus_one,
+        warn_only_performance=args.warn_only_performance,
     )
 
     files = collect_python_files(args.paths, config)
     violations = _collect_all_violations(files, config)
     _output_results(args.format, violations, len(files), args.quiet, config.lang)
-    return 1 if violations else 0
+    return int(any(v.severity == "error" or config.fail_on == "warning" for _, v in violations))
 
 
 def main() -> None:

@@ -1,663 +1,353 @@
-"""AST-анализатор сложности кода: глубина циклов, ветвления и возвраты."""
+"""Проверки структуры и повторных операций в Python-коде."""
 
 import ast
-from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Iterator
 
+from ._diagnostics import Violation, display, message, parse_suppressions, suppressed
+from ._facts import COMPREHENSIONS, FUNCTIONS, GROWTH, SMALL, child_collection_root, loaded_names, simple_path, target_names
+from ._flow import FlowVisitor, Repeat
+from ._values import reference
 from .config import Config
 
-NOQA_PATTERN = re.compile(r"#\s*noqa(?::\s*([a-zA-Z0-9_,\s-]+))?", re.IGNORECASE)
 
-_DECISION_NODES = (
-    ast.If,
-    ast.IfExp,
-    ast.For,
-    ast.AsyncFor,
-    ast.While,
-    ast.ExceptHandler,
-    ast.match_case,
-)
+_SEQUENCE = {"list", "tuple", "deque", "sequence"}
+_DECISIONS = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.match_case)
+_BRANCHES = (ast.If, ast.IfExp, ast.ExceptHandler, ast.match_case)
+_REPETITION = re.compile(r"\b(?:for|while)\b")
 
 
-_MESSAGES: dict[str, dict[str, str]] = {
-    "ru": {
-        "CG001": "Глубина вложенных циклов {depth} превышает максимум {limit} (вынесите во вспомогательную функцию или используйте O(1) поиск через set/dict)",
-        "CG002": "Функция '{name}' имеет цикломатическую сложность {complexity} (лимит: {limit})",
-        "CG003": "Функция '{name}' содержит {branches} ветвлений (лимит: {limit})",
-        "CG004": "Функция '{name}' содержит {returns} точек выхода return (лимит: {limit})",
-        "CG005": "Линейный поиск '{target}' через 'in' внутри цикла превращает сложность в O(N²). Преобразуйте коллекцию в set перед циклом или используйте словарь",
-        "CG006": "Вызов O(N) метода '{method}' на коллекции '{target}' внутри цикла приводит к сложности O(N²). Вынесите индексацию до цикла или используйте deque",
-        "CG007": "Конкатенация строк '{target} += ...' внутри цикла приводит к квадратичному копированию памяти O(N²). Собирайте части в список и используйте ''.join(...)",
-        "CG008": "Глубина вложенности списковых включений {depth} превышает максимум {limit} (сложность O(N²)+). Разверните в явную структуру или плоскую итерацию",
-    },
-    "en": {
-        "CG001": "Loop nesting depth {depth} exceeds limit of {limit} (consider extracting to a helper or using O(1) lookup/flat map)",
-        "CG002": "Function '{name}' has cyclomatic complexity of {complexity} (limit: {limit})",
-        "CG003": "Function '{name}' has {branches} branches (limit: {limit})",
-        "CG004": "Function '{name}' has {returns} returns (limit: {limit})",
-        "CG005": "Linear search '{target}' with 'in' inside a loop causes O(N²) complexity. Convert collection to set before loop or use a dict",
-        "CG006": "Call to O(N) method '{method}' on '{target}' inside a loop causes O(N²) complexity. Precompute indices before loop or use collections.deque",
-        "CG007": "String concatenation '{target} += ...' inside a loop causes quadratic O(N²) memory copying. Collect parts in a list and use ''.join(...)",
-        "CG008": "Comprehension nesting depth {depth} exceeds limit of {limit} (O(N²)+ complexity). Flatten or refactor to generator",
-    },
-}
-
-
-@dataclass(frozen=True)
-class Violation:
-    """Храни данные об обнаруженном нарушении правила сложности."""
-
-    code: str
-    line: int
-    column: int
-    message: str
-    symbol: str
-
-    def format(self, file_path: str | Path) -> str:
-        """Сформируй строку ошибки в стандартном формате UNIX."""
-        return f"{file_path}:{self.line}:{self.column}: {self.code} {self.message}"
-
-
-def _parse_noqa_codes(raw: str | None) -> set[str]:
-    """Извлеки коды подавления из комментария noqa."""
-    if not raw:
-        return {"*"}
-    return {c.strip().upper() for c in raw.split(",") if c.strip()}
-
-
-def _parse_suppressions(source: str) -> dict[int, set[str]]:
-    """Собери сопоставление номеров строк и кодов подавления."""
-    suppressions: dict[int, set[str]] = {}
-    for lineno, line in enumerate(source.splitlines(), start=1):
-        match = NOQA_PATTERN.search(line)
-        if match:
-            suppressions[lineno] = _parse_noqa_codes(match.group(1))
-    return suppressions
-
-
-def _matches_tag(code: str, tags: set[str]) -> bool:
-    """Проверь соответствие кода нарушения тегам подавления."""
-    return "*" in tags or code in tags or ("COMPLEXITY" in tags and code.startswith("CG00"))
-
-
-def _is_suppressed(
-    code: str,
-    lineno: int,
-    suppressions: dict[int, set[str]],
-    extra_lines: list[int] | None = None,
-) -> bool:
-    """Проверь наличие подавления на строке или в заголовке функции."""
-    lines = [lineno, *(extra_lines or ())]
-    for line in lines:
-        tags = suppressions.get(line)
-        if tags and _matches_tag(code, tags):
-            return True
-    return False
-
-
-def _iter_shallow_nodes(node: ast.AST) -> Iterator[ast.AST]:
-    """Обойди дочерние узлы функции без захода во вложенные def и lambda."""
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+def function_metrics(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, int, int]:
+    """Посчитать ветвления, сложность и возвраты одним обходом."""
+    complexity, branches, returns = 1, 0, 0
+    stack = list(ast.iter_child_nodes(node))
+    while stack:
+        child = stack.pop()
+        if isinstance(child, FUNCTIONS):
             continue
-        yield child
-        yield from _iter_shallow_nodes(child)
+        if isinstance(child, _DECISIONS):
+            complexity += 1
+        elif isinstance(child, ast.BoolOp):
+            complexity += len(child.values) - 1
+        elif isinstance(child, COMPREHENSIONS):
+            complexity += sum(1 + len(gen.ifs) for gen in child.generators)
+        branches += isinstance(child, _BRANCHES)
+        returns += isinstance(child, ast.Return)
+        stack.extend(ast.iter_child_nodes(child))
+    return complexity, branches, returns
 
 
-def _comp_increment(comp: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> int:
-    """Посчитай сложность генераторов и фильтров в comprehension."""
-    return sum(1 + len(gen.ifs) for gen in comp.generators)
+def valid_positional(node: ast.Call, minimum: int, maximum: int) -> bool:
+    return not node.keywords and minimum <= len(node.args) <= maximum and not any(
+        isinstance(arg, ast.Starred) for arg in node.args
+    )
 
 
-def _node_complexity(node: ast.AST) -> int:
-    """Определи вклад узла AST в цикломатическую сложность."""
-    if isinstance(node, _DECISION_NODES):
-        return 1
-    if isinstance(node, ast.BoolOp):
-        return len(node.values) - 1
-    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-        return _comp_increment(node)
-    return 0
-
-
-def _compute_cyclomatic_complexity(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
-    """Вычисли цикломатическую сложность функции по Маккейбу."""
-    return 1 + sum(_node_complexity(child) for child in _iter_shallow_nodes(func_node))
-
-
-def _compute_branches(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
-    """Посчитай количество ветвлений внутри функции."""
-    count = 0
-    for child in _iter_shallow_nodes(func_node):
-        if isinstance(child, (ast.If, ast.IfExp, ast.match_case, ast.ExceptHandler)):
-            count += 1
-    return count
-
-
-def _compute_returns(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
-    """Посчитай количество операторов return внутри функции."""
-    count = 0
-    for child in _iter_shallow_nodes(func_node):
-        if isinstance(child, ast.Return):
-            count += 1
-    return count
-
-
-class _TypeKind:
-    """Классификация типов коллекций и переменных для оценки сложности."""
-
-    UNKNOWN = 0
-    LINEAR = 1  # list, tuple, sequence, deque
-    HASH = 2    # set, dict, mapping, frozenset, keysview
-    STRING = 3  # str
-    NUMBER = 4  # int, float
-
-
-_LINEAR_TYPE_NAMES = frozenset({"list", "sequence", "tuple", "iterable", "deque"})
-_HASH_TYPE_NAMES = frozenset({"set", "dict", "mapping", "frozenset", "keysview"})
-_STRING_TYPE_NAMES = frozenset({"str"})
-_NUMBER_TYPE_NAMES = frozenset({"int", "float"})
-_STRING_VAR_NAMES = frozenset({"s", "text", "string", "buffer", "html", "sql", "output", "msg", "message"})
-
-_LITERAL_TYPE_MAP: dict[type[ast.AST], int] = {
-    ast.List: _TypeKind.LINEAR,
-    ast.Tuple: _TypeKind.LINEAR,
-    ast.ListComp: _TypeKind.LINEAR,
-    ast.Set: _TypeKind.HASH,
-    ast.Dict: _TypeKind.HASH,
-    ast.SetComp: _TypeKind.HASH,
-    ast.DictComp: _TypeKind.HASH,
-    ast.JoinedStr: _TypeKind.STRING,
-}
-_FUNC_LINEAR = frozenset({"list", "tuple", "deque", "split", "splitlines", "findall"})
-_FUNC_HASH = frozenset({"set", "frozenset", "dict", "keys", "values", "items"})
-
-
-def _classify_name(name: str) -> int:
-    """Определи класс типа по строковому имени типа."""
-    if name in _LINEAR_TYPE_NAMES:
-        return _TypeKind.LINEAR
-    if name in _HASH_TYPE_NAMES:
-        return _TypeKind.HASH
-    if name in _STRING_TYPE_NAMES:
-        return _TypeKind.STRING
-    return _TypeKind.NUMBER if name in _NUMBER_TYPE_NAMES else _TypeKind.UNKNOWN
-
-
-def _type_from_binop_union(node: ast.BinOp) -> int:
-    """Извлеки тип объединения типов через побитовое ИЛИ (|)."""
-    if isinstance(node.op, ast.BitOr):
-        left_t = _type_from_annotation(node.left)
-        return left_t if left_t != _TypeKind.UNKNOWN else _type_from_annotation(node.right)
-    return _TypeKind.UNKNOWN
-
-
-def _type_from_annotation(node: ast.AST | None) -> int:
-    """Извлеки классификацию типа из аннотации типа."""
-    if isinstance(node, (ast.Name, ast.Attribute)):
-        raw = node.id if isinstance(node, ast.Name) else node.attr
-        return _classify_name(raw.lower())
-    if isinstance(node, ast.Subscript):
-        return _type_from_annotation(node.value)
-    if isinstance(node, ast.BinOp):
-        return _type_from_binop_union(node)
-    return _TypeKind.UNKNOWN
-
-
-def _type_from_constant(val: object) -> int:
-    """Определи тип константы."""
-    if isinstance(val, str):
-        return _TypeKind.STRING
-    return _TypeKind.NUMBER if isinstance(val, (int, float)) else _TypeKind.UNKNOWN
-
-
-def _type_from_call(node: ast.Call) -> int:
-    """Определи возвращаемый тип стандартного вызова."""
-    name = node.func.id.lower() if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "").lower()
-    if name in _FUNC_LINEAR:
-        return _TypeKind.LINEAR
-    if name in _FUNC_HASH:
-        return _TypeKind.HASH
-    return _TypeKind.STRING if name == "str" else _TypeKind.UNKNOWN
-
-
-def _type_from_value(node: ast.AST | None) -> int:
-    """Определи класс типа выражения по литералу или вызову фабрики."""
-    if node is None:
-        return _TypeKind.UNKNOWN
-    t = _LITERAL_TYPE_MAP.get(type(node))
-    if t is not None:
-        return t
-    if isinstance(node, (ast.Constant, ast.Call)):
-        return _type_from_constant(node.value) if isinstance(node, ast.Constant) else _type_from_call(node)
-    return _TypeKind.UNKNOWN
-
-
-def _scan_ann_assign(stmt: ast.AnnAssign, types: dict[str, int]) -> None:
-    """Собери тип из аннотированного присваивания."""
-    if isinstance(stmt.target, ast.Name):
-        t = _type_from_annotation(stmt.annotation)
-        effective = t if t != _TypeKind.UNKNOWN else _type_from_value(stmt.value)
-        if effective != _TypeKind.UNKNOWN:
-            types[stmt.target.id] = effective
-
-
-def _scan_assign(stmt: ast.Assign, types: dict[str, int]) -> None:
-    """Собери тип из обычного присваивания."""
-    t = _type_from_value(stmt.value)
-    if t != _TypeKind.UNKNOWN:
-        for target in stmt.targets:
-            if isinstance(target, ast.Name):
-                types[target.id] = t
-
-
-def _scan_block_types(statements: list[ast.stmt]) -> dict[str, int]:
-    """Извлеки типы переменных из аннотаций и присваиваний в блоке кода."""
-    types: dict[str, int] = {}
-    for stmt in statements:
-        if isinstance(stmt, ast.AnnAssign):
-            _scan_ann_assign(stmt, types)
-        elif isinstance(stmt, ast.Assign):
-            _scan_assign(stmt, types)
-    return types
-
-
-def _build_func_scope(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, int]:
-    """Собери таблицу типов аргументов и локальных переменных функции."""
-    scope: dict[str, int] = {}
-    for arg in (
-        func_node.args.posonlyargs
-        + func_node.args.args
-        + func_node.args.kwonlyargs
-    ):
-        t = _type_from_annotation(arg.annotation)
-        if t != _TypeKind.UNKNOWN:
-            scope[arg.arg] = t
-        elif arg.arg.endswith(("_list", "_tuple", "_seq", "_array")):
-            scope[arg.arg] = _TypeKind.LINEAR
-        elif arg.arg.endswith(("_set", "_dict", "_map")):
-            scope[arg.arg] = _TypeKind.HASH
-
-    scope.update(_scan_block_types(func_node.body))
-    return scope
-
-
-def _get_comprehension_depth(comp: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> int:
-    """Вычисли совокупную глубину генераторов и вложенных включений."""
-    depth = len(comp.generators)
-    inner = comp.elt if hasattr(comp, "elt") else getattr(comp, "value", None)
-    if isinstance(inner, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-        depth += _get_comprehension_depth(inner)
-    return depth
-
-
-def _is_linear_tuple(node: ast.Tuple) -> bool:
-    """Проверь, является ли кортеж динамическим или длинным."""
-    return any(not isinstance(e, ast.Constant) for e in node.elts) or len(node.elts) > 5
-
-
-def _is_linear_call(node: ast.Call) -> bool:
-    """Проверь, возвращает ли вызов линейную последовательность."""
-    name = node.func.id.lower() if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "").lower()
-    return name in _FUNC_LINEAR
-
-
-def _is_index_zero_arg(args: list[ast.expr]) -> bool:
-    """Проверь равенство первого аргумента целочисленному нулю 0."""
-    if not args:
-        return False
-    first = args[0]
-    return isinstance(first, ast.Constant) and first.value == 0
-
-
-class ComplexityChecker(ast.NodeVisitor):
-    """Обходи AST и фиксируй нарушения правил сложности."""
+class ComplexityChecker(FlowVisitor):
+    """Находить нарушения по локальным фактам и стеку повторений."""
 
     def __init__(self, config: Config, suppressions: dict[int, set[str]]) -> None:
-        """Инициализируй чекер конфигурацией и таблицей подавлений."""
+        super().__init__(track_iterations=config.check_n_plus_one)
         self.config = config
         self.suppressions = suppressions
         self.violations: list[Violation] = []
-        self._loop_depth = 0
-        self._scopes: list[dict[str, int]] = [{}]
+        self._covered: set[ast.AST] = set()
 
-    def _msg(self, code: str, **kwargs: object) -> str:
-        """Сформируй текст сообщения на настроенном языке (ru/en)."""
-        lang = self.config.lang if self.config.lang in _MESSAGES else "en"
-        template = _MESSAGES[lang].get(code, "")
-        return template.format(**kwargs)
+    def report(
+        self, code: str, node: ast.AST, symbol: str, loop: Repeat | None = None,
+        severity: str = "error", header: list[int] | None = None, **data: object,
+    ) -> None:
+        if suppressed(code, node.lineno, self.suppressions, header):
+            return
+        if code >= "CG005" and self.config.warn_only_performance:
+            severity = "warning"
+        loop_line = loop.line if loop is not None else None
+        self.violations.append(Violation(
+            code, node.lineno, node.col_offset + 1,
+            message(self.config.lang, code, loop_line, **data), symbol, loop_line, severity,
+        ))
 
-    def _lookup_type(self, name: str) -> int:
-        """Найди тип переменной в стеке областей видимости."""
-        for scope in reversed(self._scopes):
-            if name in scope:
-                return scope[name]
-        return self._infer_name_suffix_type(name)
+    def outer_repeat(self) -> Repeat | None:
+        return next((repeat for repeat in self.repeats if not repeat.small), None)
 
-    def _infer_name_suffix_type(self, name: str) -> int:
-        """Определи тип по семантическому суффиксу имени переменной."""
-        if name.endswith(("_list", "_tuple", "_seq", "_array")):
-            return _TypeKind.LINEAR
-        if name.endswith(("_set", "_dict", "_map")):
-            return _TypeKind.HASH
-        return _TypeKind.STRING if name in _STRING_VAR_NAMES else _TypeKind.UNKNOWN
+    def stable_repeat(
+        self, names: set[str], *, skip_sorts: bool = False, key_names: set[str] | None = None
+    ) -> Repeat | None:
+        """Найти внешний цикл, перед которым эти данные уже доступны."""
+        result = None
+        for repeat in reversed(self.repeats):
+            if names & repeat.changes:
+                break
+            if (names if not skip_sorts else key_names or set()) & repeat.sorts:
+                break
+            if not repeat.small:
+                result = repeat
+        return result
 
-    def visit_For(self, node: ast.For) -> None:
-        """Проверь глубину синхронного цикла for."""
-        self._check_loop(node)
+    def on_explicit_repeat(self, node: ast.AST) -> None:
+        limit = self.config.max_loop_depth
+        if limit > 0 and (depth := sum(not repeat.comprehension for repeat in self.repeats)) > limit:
+            self.report("CG001", node, "<loop>", depth=depth, limit=limit)
 
-    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        """Проверь глубину асинхронного цикла async for."""
-        self._check_loop(node)
+    def on_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if max(self.config.max_complexity, self.config.max_branches, self.config.max_returns) <= 0:
+            return
+        complexity, branches, returns = function_metrics(node)
+        header = [deco.lineno for deco in node.decorator_list] + list(range(node.lineno, node.body[0].lineno))
+        for code, name, value, limit in (
+            ("CG002", "complexity", complexity, self.config.max_complexity),
+            ("CG003", "branches", branches, self.config.max_branches),
+            ("CG004", "returns", returns, self.config.max_returns),
+        ):
+            if 0 < limit < value:
+                self.report(code, node, node.name, header=header, name=node.name, limit=limit, **{name: value})
 
-    def visit_While(self, node: ast.While) -> None:
-        """Проверь глубину цикла while."""
-        self._check_loop(node)
-
-    def _check_loop(self, node: ast.For | ast.AsyncFor | ast.While) -> None:
-        """Зафиксируй нарушение при превышении лимита вложенности циклов."""
-        self._loop_depth += 1
-        if self.config.max_loop_depth > 0 and self._loop_depth > self.config.max_loop_depth:
-            code = "CG001"
-            col = node.col_offset + 1
-            if not _is_suppressed(code, node.lineno, self.suppressions):
-                msg = self._msg(code, depth=self._loop_depth, limit=self.config.max_loop_depth)
-                self.violations.append(
-                    Violation(code=code, line=node.lineno, column=col, message=msg, symbol="<loop>")
-                )
-
-        self.generic_visit(node)
-        self._loop_depth -= 1
-
-    def _is_linear_named_target(self, node: ast.AST, target_name: str) -> tuple[bool, str]:
-        """Проверь линейность переменной или атрибута."""
-        if isinstance(node, ast.Name):
-            t = self._lookup_type(node.id)
-            return (t == _TypeKind.LINEAR or (self.config.strict and t != _TypeKind.HASH)), node.id
-        if isinstance(node, ast.Attribute):
-            is_linear = node.attr.endswith(("_list", "_tuple", "_seq", "_array"))
-            return is_linear, target_name
-        return False, target_name
-
-    def _is_linear_target(self, node: ast.AST) -> tuple[bool, str]:
-        """Определи, является ли правый операнд 'in' линейной коллекцией O(N)."""
-        target_name = ast.unparse(node) if hasattr(ast, "unparse") else "<target>"
-        if isinstance(node, (ast.List, ast.ListComp, ast.GeneratorExp)):
-            return True, target_name
-        if isinstance(node, ast.Tuple):
-            return _is_linear_tuple(node), target_name
-        if isinstance(node, ast.Call):
-            return _is_linear_call(node), target_name
-        return self._is_linear_named_target(node, target_name)
-
-    def _check_compare_op(self, node: ast.Compare, op: ast.cmpop, comparator: ast.AST) -> None:
-        """Проверь отдельную операцию сравнения на линейный поиск."""
-        if isinstance(op, (ast.In, ast.NotIn)):
-            is_linear, target_repr = self._is_linear_target(comparator)
-            if is_linear and not _is_suppressed("CG005", node.lineno, self.suppressions):
-                msg = self._msg("CG005", target=target_repr)
-                self.violations.append(
-                    Violation(code="CG005", line=node.lineno, column=node.col_offset + 1, message=msg, symbol=target_repr)
-                )
+    def on_comprehension_repeat(self, node: ast.AST, repeat: Repeat) -> None:
+        limit = self.config.max_comprehension_depth
+        if limit <= 0 or node in self._covered:
+            return
+        previous = [outer for outer in self.repeats[:-1] if outer.comprehension]
+        if not previous:
+            return
+        root = child_collection_root(repeat.source)
+        for outer in reversed(previous):
+            if root in outer.targets:
+                repeat.parent = outer.parent or outer.node
+                return
+        independent = [outer for outer in previous if not outer.small and outer.parent is None]
+        if not repeat.small and len(independent) >= limit:
+            self.report(
+                "CG008", node, "<comprehension>", independent[0], "warning",
+                depth=len(independent) + 1, limit=limit,
+            )
+            self._covered.add(node)
 
     def visit_Compare(self, node: ast.Compare) -> None:
-        """Проверь линейный поиск in/not in внутри циклов (CG005)."""
-        if self._loop_depth > 0 and self.config.check_linear_in_loop:
-            for op, comparator in zip(node.ops, node.comparators):
-                self._check_compare_op(node, op, comparator)
+        self.visit(node.left)
+        for op, right in zip(node.ops, node.comparators):
+            if self.repeats and isinstance(op, (ast.In, ast.NotIn)):
+                if not self.check_rebuild(node, right) and self.config.check_linear_in_loop:
+                    self.check_membership(node, op, right)
+            self.visit(right)
+
+    def check_membership(self, node: ast.Compare, op: ast.cmpop, target: ast.AST) -> None:
+        loop = self.outer_repeat()
+        fact = self.fact(target)
+        if loop and fact.kind in _SEQUENCE and not is_small(fact.size):
+            label = display(target)
+            self.report(
+                "CG005", node, label, loop, severity(fact.kind), target=label,
+                operator="not in" if isinstance(op, ast.NotIn) else "in",
+            )
+            if isinstance(target, ast.ListComp):
+                self._covered.add(target)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if self.repeats and isinstance(node.ctx, ast.Load):
+            self.check_rebuild(node, node.value)
         self.generic_visit(node)
-
-    def _check_pop_insert_call(self, node: ast.Call, attr: str, target: str) -> tuple[bool, str, str]:
-        """Проверь вызовы pop(0) и insert(0, ...)."""
-        if not _is_index_zero_arg(node.args):
-            return False, "", ""
-        if attr in ("pop", "insert"):
-            desc = "pop(0)" if attr == "pop" else "insert(0, ...)"
-            return True, desc, target
-        return False, "", ""
-
-    def _check_remove_call(self, value_node: ast.AST, attr: str, target: str) -> tuple[bool, str, str]:
-        """Проверь вызов .remove() на коллекции."""
-        t = self._lookup_type(value_node.id) if isinstance(value_node, ast.Name) else _TypeKind.UNKNOWN
-        return (t != _TypeKind.HASH), attr, target
-
-    def _check_quadratic_call(self, node: ast.Call) -> tuple[bool, str, str]:
-        """Определи наличие вызова O(N) метода в цикле."""
-        if not isinstance(node.func, ast.Attribute):
-            return False, "", ""
-        attr = node.func.attr
-        target = ast.unparse(node.func.value) if hasattr(ast, "unparse") else "<col>"
-        if attr in ("index", "count"):
-            return True, attr, target
-        if attr == "remove":
-            return self._check_remove_call(node.func.value, attr, target)
-        return self._check_pop_insert_call(node, attr, target)
 
     def visit_Call(self, node: ast.Call) -> None:
-        """Проверь вызовы O(N) методов списков внутри циклов (CG006)."""
-        if self._loop_depth > 0 and self.config.check_quadratic_methods:
-            is_viol, desc, target = self._check_quadratic_call(node)
-            if is_viol and not _is_suppressed("CG006", node.lineno, self.suppressions):
-                msg = self._msg("CG006", method=desc, target=target)
-                self.violations.append(
-                    Violation(code="CG006", line=node.lineno, column=node.col_offset + 1, message=msg, symbol=desc)
-                )
+        if self.repeats:
+            if isinstance(node.func, ast.Attribute):
+                self.check_method_call(node)
+            else:
+                builtin = reference(node.func, self.facts)
+                if builtin == "next":
+                    self.check_next(node)
+                elif builtin == "sorted" and len(node.args) == 1:
+                    self.check_sort(node, node.args[0], in_place=False)
         self.generic_visit(node)
+        if isinstance(node.func, ast.Attribute) and node.func.attr in GROWTH:
+            self.forget_size(node.func.value)
 
-    def _is_string_value(self, val: ast.AST) -> bool:
-        """Проверь, является ли выражение строковым значением."""
-        if isinstance(val, ast.Constant):
-            return isinstance(val.value, str)
-        is_str_call = bool(isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "str")
-        return isinstance(val, ast.JoinedStr) or is_str_call
+    def check_method_call(self, node: ast.Call) -> None:
+        func = node.func
+        owner = func.value
+        if func.attr == "get" and valid_positional(node, 1, 2) and self.check_rebuild(node, owner):
+            return
+        fact = self.fact(owner)
+        if func.attr == "sort" and fact.kind == "list" and not node.args:
+            self.check_sort(node, owner, in_place=True)
+            return
+        if self.config.check_n_plus_one and self.check_query(node, owner, fact.kind):
+            return
+        if not self.config.check_quadratic_methods or fact.kind not in _SEQUENCE or is_small(fact.size):
+            return
+        loop = self.outer_repeat()
+        if loop and (method := self.linear_method(node, fact.kind)):
+            label = display(owner)
+            advice = method if method in {"index", "count", "remove"} else "end"
+            self.report("CG006", node, method, loop, severity(fact.kind), method=method, target=label, advice=advice)
 
-    def _is_string_aug_assign(self, node: ast.AugAssign) -> bool:
-        """Определи, относится ли += к конкатенации строк."""
-        if not isinstance(node.target, ast.Name):
-            return False
-        t = self._lookup_type(node.target.id)
-        if t == _TypeKind.STRING:
-            return True
-        if t == _TypeKind.NUMBER:
-            return False
-        return self._is_string_value(node.value)
-
-    def _record_string_concat(self, node: ast.AugAssign) -> None:
-        """Зафиксируй нарушение правила конкатенации строк (CG007)."""
-        target_repr = ast.unparse(node.target) if hasattr(ast, "unparse") else "<str>"
-        if not _is_suppressed("CG007", node.lineno, self.suppressions):
-            msg = self._msg("CG007", target=target_repr)
-            self.violations.append(
-                Violation(code="CG007", line=node.lineno, column=node.col_offset + 1, message=msg, symbol=target_repr)
-            )
+    def linear_method(self, node: ast.Call, kind: str) -> str:
+        name = node.func.attr
+        if name == "index" and valid_positional(node, 1, 3):
+            return name
+        if name == "count" and valid_positional(node, 1, 1):
+            return name
+        if name == "remove" and kind in {"list", "deque"} and valid_positional(node, 1, 1):
+            return name
+        if kind == "list" and name in {"pop", "insert"}:
+            n_args = 1 if name == "pop" else 2
+            if valid_positional(node, n_args, n_args) and self.fact(node.args[0]).integer == 0:
+                return "pop(0)" if name == "pop" else "insert(0, ...)"
+        return ""
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        """Проверь квадратичную конкатенацию строк += в цикле (CG007)."""
-        if self._loop_depth > 0 and self.config.check_string_concat:
-            if isinstance(node.op, ast.Add) and self._is_string_aug_assign(node):
-                self._record_string_concat(node)
-        self.generic_visit(node)
+        if self.config.check_string_concat and isinstance(node.op, ast.Add) and isinstance(node.target, ast.Name):
+            name = node.target.id
+            if self.fact(node.target).kind == "str":
+                loop = next((repeat for repeat in self.repeats if not repeat.small and name in repeat.strings), None)
+                if loop is not None:
+                    self.report("CG007", node, name, loop, "warning", target=name)
+        super().visit_AugAssign(node)
 
-    def visit_ListComp(self, node: ast.ListComp) -> None:
-        """Проверь вложенность списковых включений (CG008)."""
-        self._check_comprehension(node)
-        self.generic_visit(node)
-
-    def visit_SetComp(self, node: ast.SetComp) -> None:
-        """Проверь вложенность включений множеств (CG008)."""
-        self._check_comprehension(node)
-        self.generic_visit(node)
-
-    def visit_DictComp(self, node: ast.DictComp) -> None:
-        """Проверь вложенность словарных включений (CG008)."""
-        self._check_comprehension(node)
-        self.generic_visit(node)
-
-    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-        """Проверь вложенность генераторных выражений (CG008)."""
-        self._check_comprehension(node)
-        self.generic_visit(node)
-
-    def _check_comprehension(
-        self,
-        node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
-    ) -> None:
-        """Зафиксируй нарушение при превышении лимита вложенности comprehension."""
-        if self.config.max_comprehension_depth <= 0:
+    def check_next(self, node: ast.Call) -> None:
+        if not valid_positional(node, 1, 2) or not isinstance(node.args[0], ast.GeneratorExp):
             return
-        depth = _get_comprehension_depth(node)
-        if depth > self.config.max_comprehension_depth:
-            code = "CG008"
-            if not _is_suppressed(code, node.lineno, self.suppressions):
-                msg = self._msg(code, depth=depth, limit=self.config.max_comprehension_depth)
-                self.violations.append(
-                    Violation(
-                        code=code,
-                        line=node.lineno,
-                        column=node.col_offset + 1,
-                        message=msg,
-                        symbol="<comprehension>",
-                    )
-                )
-
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        """Проверь сложность синхронной функции."""
-        self._check_function(node)
-        scope = _build_func_scope(node)
-        self._scopes.append(scope)
-        self.generic_visit(node)
-        self._scopes.pop()
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        """Проверь сложность асинхронной функции."""
-        self._check_function(node)
-        scope = _build_func_scope(node)
-        self._scopes.append(scope)
-        self.generic_visit(node)
-        self._scopes.pop()
-
-    def _collect_header_lines(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[int]:
-        """Собери номера строк сигнатуры и декораторов функции."""
-        lines = [node.lineno]
-        for deco in node.decorator_list:
-            lines.append(deco.lineno)
-        if node.body:
-            lines.extend(range(node.lineno, node.body[0].lineno))
-        return lines
-
-    def _check_func_complexity(
-        self,
-        node: ast.FunctionDef | ast.AsyncFunctionDef,
-        col: int,
-        header: list[int],
-    ) -> None:
-        """Проверь цикломатическую сложность функции (CG002)."""
-        if self.config.max_complexity <= 0:
+        gen = node.args[0]
+        if len(gen.generators) != 1:
             return
-        complexity = _compute_cyclomatic_complexity(node)
-        if complexity > self.config.max_complexity:
-            code = "CG002"
-            if not _is_suppressed(code, node.lineno, self.suppressions, header):
-                msg = self._msg(code, name=node.name, complexity=complexity, limit=self.config.max_complexity)
-                self.violations.append(
-                    Violation(code=code, line=node.lineno, column=col, message=msg, symbol=node.name)
-                )
-
-    def _check_func_branches(
-        self,
-        node: ast.FunctionDef | ast.AsyncFunctionDef,
-        col: int,
-        header: list[int],
-    ) -> None:
-        """Проверь количество ветвлений в функции (CG003)."""
-        if self.config.max_branches <= 0:
+        clause = gen.generators[0]
+        if clause.is_async or not simple_path(clause.iter) or is_small(self.fact(clause.iter).size):
             return
-        branches = _compute_branches(node)
-        if branches > self.config.max_branches:
-            code = "CG003"
-            if not _is_suppressed(code, node.lineno, self.suppressions, header):
-                msg = self._msg(code, name=node.name, branches=branches, limit=self.config.max_branches)
-                self.violations.append(
-                    Violation(code=code, line=node.lineno, column=col, message=msg, symbol=node.name)
-                )
+        element_names = target_names(clause.target)
+        for condition in clause.ifs:
+            if not isinstance(condition, ast.Compare) or len(condition.ops) != 1 or not isinstance(condition.ops[0], ast.Eq):
+                continue
+            left, right = loaded_names(condition.left), loaded_names(condition.comparators[0])
+            if not left & element_names:
+                left, right = right, left
+            if not left & element_names or right & element_names:
+                continue
+            loop = self.stable_repeat(loaded_names(clause.iter) | (left - element_names))
+            if loop and right & set().union(*(repeat.targets for repeat in self.repeats)):
+                label = display(clause.iter)
+                self.report("CG009", node, label, loop, "warning", target=label)
+                self._covered.add(gen)
+                return
 
-    def _check_func_returns(
-        self,
-        node: ast.FunctionDef | ast.AsyncFunctionDef,
-        col: int,
-        header: list[int],
-    ) -> None:
-        """Проверь количество точек выхода return в функции (CG004)."""
-        if self.config.max_returns <= 0:
+    def check_rebuild(self, node: ast.AST, target: ast.AST) -> bool:
+        if isinstance(target, ast.Call) and reference(target.func, self.facts) in {"set", "dict"}:
+            if not valid_positional(target, 1, 1):
+                return False
+            source = target.args[0]
+        elif isinstance(target, (ast.SetComp, ast.DictComp)):
+            source = target
+        else:
+            return False
+        if is_small(self.fact(source).size):
+            return False
+        names = stable_source_names(source)
+        if names is None or (loop := self.stable_repeat(names)) is None:
+            return False
+        label = display(target)
+        self.report("CG010", node, label, loop, "warning", target=label)
+        self._covered.add(target)
+        return True
+
+    def check_sort(self, node: ast.Call, source: ast.AST, in_place: bool) -> None:
+        if not simple_path(source) or is_small(self.fact(source).size):
             return
-        returns = _compute_returns(node)
-        if returns > self.config.max_returns:
-            code = "CG004"
-            if not _is_suppressed(code, node.lineno, self.suppressions, header):
-                msg = self._msg(code, name=node.name, returns=returns, limit=self.config.max_returns)
-                self.violations.append(
-                    Violation(code=code, line=node.lineno, column=col, message=msg, symbol=node.name)
-                )
+        if any(kw.arg not in {"key", "reverse"} for kw in node.keywords):
+            return
+        key_names = set()
+        for keyword in node.keywords:
+            value = keyword.value
+            if isinstance(value, ast.Lambda):
+                args = value.args
+                key_names.update(loaded_names(value.body) - {arg.arg for arg in [
+                    *args.posonlyargs, *args.args, *args.kwonlyargs,
+                    *([args.vararg] if args.vararg else []), *([args.kwarg] if args.kwarg else []),
+                ]})
+                for default in [*args.defaults, *(arg for arg in args.kw_defaults if arg is not None)]:
+                    key_names.update(loaded_names(default))
+            elif isinstance(value, (ast.Constant, ast.Name, ast.Attribute)):
+                key_names.update(loaded_names(value))
+            else:
+                return
+        loop = self.stable_repeat(loaded_names(source) | key_names, skip_sorts=in_place, key_names=key_names)
+        if loop:
+            label = display(node)
+            self.report("CG011", node, label, loop, "warning", target=label)
 
-    def _check_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        """Проанализируй функцию по правилам CG002, CG003 и CG004."""
-        col = node.col_offset + 1
-        header = self._collect_header_lines(node)
-        self._check_func_complexity(node, col, header)
-        self._check_func_branches(node, col, header)
-        self._check_func_returns(node, col, header)
-
-
-def _handle_syntax_error(exc: SyntaxError, suppressions: dict[int, set[str]]) -> list[Violation]:
-    """Сформируй нарушение CG000 при синтаксической ошибке в файле."""
-    lineno = exc.lineno or 1
-    col = (exc.offset or 0) + 1
-    if _is_suppressed("CG000", lineno, suppressions):
-        return []
-    return [
-        Violation(
-            code="CG000",
-            line=lineno,
-            column=col,
-            message=f"SyntaxError: {exc.msg}",
-            symbol="<syntax>",
+    def check_query(self, node: ast.Call, owner: ast.AST, kind: str) -> bool:
+        if node.func.attr not in {"execute", "scalar", "scalars", "get"}:
+            return False
+        uow_session = (
+            isinstance(owner, ast.Attribute) and owner.attr == "session" and
+            (isinstance(owner.value, ast.Name) and owner.value.id == "uow" or
+             isinstance(owner.value, ast.Attribute) and owner.value.attr == "uow")
         )
-    ]
+        if kind != "session" and not uow_session:
+            return False
+        args = [*node.args, *(kw.value for kw in node.keywords)]
+        names = set().union(*(loaded_names(arg) for arg in args))
+        iterations = frozenset().union(
+            *(self.facts[name].iterations for name in names if name in self.facts)
+        )
+        loop = next((repeat for repeat in self.repeats if not repeat.small and (
+            repeat.node in iterations or isinstance(repeat.node, ast.While) and repeat.changes & names
+        )), None)
+        if loop is None:
+            return False
+        label = display(node.func)
+        self.report("CG012", node, label, loop, "warning", target=label)
+        return True
+
+
+def stable_source_names(node: ast.AST) -> set[str] | None:
+    if simple_path(node):
+        return loaded_names(node)
+    if not isinstance(node, COMPREHENSIONS):
+        return None
+    names, locals_ = set(), set()
+    for comp in node.generators:
+        if comp.is_async or not simple_path(comp.iter):
+            return None
+        names.update(loaded_names(comp.iter) - locals_)
+        locals_.update(target_names(comp.target))
+        for condition in comp.ifs:
+            names.update(loaded_names(condition) - locals_)
+    for value in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
+        names.update(loaded_names(value) - locals_)
+    return names
+
+
+def is_small(size: int | None) -> bool:
+    return size is not None and size <= SMALL
+
+
+def severity(kind: str) -> str:
+    return "warning" if kind == "sequence" else "error"
 
 
 def check_source(source: str, config: Config | None = None, filename: str = "<string>") -> list[Violation]:
-    """Выполни проверку исходного кода Python и верни список нарушений."""
-    effective_config = config or Config()
-    suppressions = _parse_suppressions(source)
-
+    """Проверить исходный код Python и вернуть отсортированные нарушения."""
+    suppressions = parse_suppressions(source)
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError as exc:
-        return _handle_syntax_error(exc, suppressions)
-
-    checker = ComplexityChecker(effective_config, suppressions)
-    if hasattr(tree, "body"):
-        checker._scopes[0].update(_scan_block_types(tree.body))
-    checker.visit(tree)
-    return sorted(checker.violations, key=lambda v: (v.line, v.column, v.code))
+        line = exc.lineno or 1
+        if suppressed("CG000", line, suppressions):
+            return []
+        return [Violation("CG000", line, (exc.offset or 0) + 1, f"SyntaxError: {exc.msg}", "<syntax>")]
+    checker = ComplexityChecker(config or Config(), suppressions)
+    if _REPETITION.search(source):
+        checker.visit(tree)
+    else:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                checker.on_function(node)
+    return sorted(checker.violations, key=lambda violation: (violation.line, violation.column, violation.code))
 
 
 def check_file(file_path: Path | str, config: Config | None = None) -> list[Violation]:
-    """Прочитай файл и верни список нарушений сложности."""
+    """Прочитать файл Python и проверить его содержимое."""
     path = Path(file_path)
     try:
         source = path.read_text(encoding="utf-8")
     except (UnicodeDecodeError, OSError) as exc:
-        return [
-            Violation(
-                code="CG000",
-                line=1,
-                column=1,
-                message=f"Failed to read file: {exc}",
-                symbol="<file>",
-            )
-        ]
-
+        return [Violation("CG000", 1, 1, f"Failed to read file: {exc}", "<file>")]
     return check_source(source, config=config, filename=str(path))

@@ -1,5 +1,9 @@
 """Тесты для правил контроля сложности CG001-CG004."""
 
+from textwrap import dedent
+
+import pytest
+
 from complexity_guard.checker import check_source
 from complexity_guard.config import Config
 
@@ -316,13 +320,13 @@ def test_cg005_linear_search_in_list_literal() -> None:
     source = """
 def find_matches(items):
     for x in items:
-        if x in [10, 20, 30]:
+        if x in [1, 2, 3, 4, 5, 6, 7, 8, 9]:
             print(x)
 """
     violations = check_source(source)
     cg005 = [v for v in violations if v.code == "CG005"]
     assert len(cg005) == 1
-    assert "[10, 20, 30]" in cg005[0].message
+    assert "[1, 2, 3, 4, 5, 6, 7, 8, 9]" in cg005[0].message
     assert cg005[0].line == 4
 
 
@@ -413,7 +417,7 @@ def check(items: list[int], bad: list[int]):
 def test_cg006_index_and_count_in_loop() -> None:
     """Проверь вызовы O(N) методов .index() и .count() внутри цикла (CG006)."""
     source = """
-def scan(items, targets):
+def scan(items: tuple[int, ...], targets):
     for t in targets:
         pos = items.index(t)
         cnt = items.count(t)
@@ -516,24 +520,22 @@ def sum_values(items: list[int]):
 def test_cg008_nested_comprehension() -> None:
     """Проверь фиксацию вложенных списковых включений [[... for ...] for ...] (CG008)."""
     source = """
-def double_grid(matrix):
-    return [[val * 2 for val in row] for row in matrix]
+def double_grid(rows, columns):
+    return [[(row, col) for col in columns] for row in rows]
 """
     violations = check_source(source)
     cg008 = [v for v in violations if v.code == "CG008"]
     assert len(cg008) == 1
-    assert "depth 2 exceeds limit of 1" in cg008[0].message
+    assert "Independent iteration depth 2 exceeds limit of 1" in cg008[0].message
 
 
-def test_cg008_multiple_generators_in_single_comp() -> None:
-    """Проверь фиксацию нескольких for в одном comprehension (CG008)."""
+def test_cg008_child_collection_is_safe() -> None:
+    """Обход каждой строки матрицы обрабатывает каждую ячейку один раз."""
     source = """
 def flatten(matrix):
     return [cell for row in matrix for cell in row]
 """
-    violations = check_source(source)
-    cg008 = [v for v in violations if v.code == "CG008"]
-    assert len(cg008) == 1
+    assert not any(v.code == "CG008" for v in check_source(source))
 
 
 def test_cg008_single_comprehension_is_safe() -> None:
@@ -549,8 +551,8 @@ def double_list(items):
 def test_cg008_custom_threshold() -> None:
     """Проверь настраиваемый порог глубины включений."""
     source = """
-def double_grid(matrix):
-    return [[val * 2 for val in row] for row in matrix]
+def double_grid(rows, columns):
+    return [[(row, col) for col in columns] for row in rows]
 """
     cfg = Config(max_comprehension_depth=2)
     violations = check_source(source, config=cfg)
@@ -570,4 +572,258 @@ def search(items: list[int], targets: list[int]):
     cg005 = [v for v in violations if v.code == "CG005"]
     assert len(cg005) == 1
     assert "Линейный поиск 'items'" in cg005[0].message
-    assert "O(N²)" in cg005[0].message
+    assert "O(N×M)" in cg005[0].message
+
+
+
+def algorithmic(source: str, **options) -> list:
+    return [
+        v for v in check_source(dedent(source), Config(**options))
+        if v.code >= "CG005"
+    ]
+
+
+@pytest.mark.parametrize("size", [8, 9])
+def test_membership_cutoff_for_literal_enums_and_range(size) -> None:
+    enum_values = ", ".join(f"State.S{i}" for i in range(size))
+    code = f"""
+    def process(rows, ids: list[int]):
+        states = ({enum_values})
+        for row in rows:
+            if row.state not in states:
+                pass
+        start, stop = 2, {size + 2}
+        for item in range(start, stop):
+            if item in ids:
+                pass
+    """
+    assert [v.symbol for v in algorithmic(code)] == (["states", "ids"] if size == 9 else [])
+
+
+@pytest.mark.parametrize("mutate", ["items.append(x)", "items.extend([x])", "items.insert(0, x)", "items += [x]"])
+def test_empty_list_that_grows_is_already_unbounded_before_mutation(mutate) -> None:
+    violations = algorithmic(f"""
+    def collect(xs):
+        items = []
+        for x in xs:
+            if x not in items:
+                {mutate}
+    """)
+    assert [(v.code, v.loop_line) for v in violations if v.code == "CG005"] == [("CG005", 4)]
+
+
+def test_rebindings_and_other_functions_do_not_supply_type_facts() -> None:
+    assert not algorithmic("""
+    def early(rows, guessed_list, text):
+        for row in rows:
+            if row in guessed_list:
+                text += "x"
+        guessed_list = []
+
+    def other(rows, guessed_list):
+        for row in rows:
+            if row in guessed_list:
+                pass
+
+    def forget(rows, ids: list[int]):
+        ids = load()
+        for row in rows:
+            if row in ids:
+                pass
+    """, strict=True)
+
+
+def test_branch_join_keeps_only_shared_facts() -> None:
+    violations = algorithmic("""
+    def branch(rows, one: list, two: list, three: set, switch):
+        if switch:
+            common = one
+            different = one
+        else:
+            common = two
+            different = three
+        for row in rows:
+            if row in common or row in different:
+                pass
+    """)
+    assert [(v.symbol, v.severity) for v in violations] == [("common", "error")]
+
+
+def test_repetition_header_else_and_function_boundaries() -> None:
+    violations = algorithmic("""
+    def scan(rows, ids: list):
+        for row in make_rows(0 in ids):
+            for token in range(2):
+                use(row in ids)
+            def deferred():
+                return row in ids
+            callback = lambda: row in ids
+        else:
+            use(0 in ids)
+        while current() in ids:
+            break
+        else:
+            use(0 in ids)
+    """)
+    assert [(v.code, v.line, v.loop_line) for v in violations] == [
+        ("CG005", 5, 3), ("CG005", 11, 11),
+    ]
+
+
+def test_abstract_sequence_warns_and_unrelated_methods_are_ignored() -> None:
+    violations = algorithmic("""
+    from collections import deque as Queue
+    from typing import Sequence as Seq
+
+    def scan(items: Seq[int], rows, progress, func, counts: dict):
+        queue = Queue(rows)
+        for row in rows:
+            if row in items:
+                pass
+            items.index(row)
+            queue.remove(row)
+            queue.pop(0)
+            queue.count(val=row)
+            queue.index()
+            queue.insert(0)
+            counts.pop(0)
+            progress.count()
+            func.count(row)
+    """)
+    assert [(v.code, v.symbol, v.severity) for v in violations] == [
+        ("CG005", "items", "warning"),
+        ("CG006", "index", "warning"),
+        ("CG006", "remove", "error"),
+    ]
+
+
+def test_string_accumulation_only_warns_when_value_carries_between_iterations() -> None:
+    violations = algorithmic("""
+    def render(rows):
+        result = ""
+        for row in rows:
+            result += str(row)
+        for row in rows:
+            result += str(row)
+            result = ""
+        for row in rows:
+            per_row = ""
+            per_row += str(row)
+    """)
+    assert [(v.code, v.line, v.severity) for v in violations] == [("CG007", 5, "warning")]
+
+
+def test_comprehensions_have_ordered_repetition_and_track_unpacking() -> None:
+    violations = algorithmic("""
+    def flatten(rows, ids: list, columns):
+        first = [row for row in lookup(0 in ids)]
+        second = [row for row in rows if row in ids]
+        nested = [cell for _, row in rows for cell in row.children]
+        fixed = [(row, i) for row in rows for i in range(8)]
+        pairs = [(row, col) for row in rows for col in columns if col.id == row.id]
+        budget = [(row, i) for row in rows for i in range(row.limit)]
+    """)
+    assert [(v.code, v.line, v.loop_line) for v in violations] == [
+        ("CG005", 4, 4), ("CG008", 7, 7), ("CG008", 8, 8),
+    ]
+
+
+def test_next_only_warns_for_builtin_lookup_on_independent_source() -> None:
+    violations = algorithmic("""
+    def scan(shifts, users, iterator):
+        for shift in shifts:
+            yield next((u for u in users if u.id == shift.user_id), None)
+            yield next((u for u in shift.users if u.id == shift.user_id), None)
+            yield next(iterator, None)
+    def shadow(shifts, users, next):
+        for shift in shifts:
+            yield next((u for u in users if u.id == shift.user_id), None)
+    """)
+    assert [(v.code, v.line, v.loop_line, v.severity) for v in violations] == [("CG009", 4, 3, "warning")]
+    assert "first match" in violations[0].message
+
+
+def test_rebuilt_index_warns_at_lookup_but_not_for_copies() -> None:
+    violations = algorithmic("""
+    def check(rows, ids, pairs, users):
+        for row in rows:
+            yield row.id in set(ids)
+            yield dict(pairs)[row.id]
+            yield {u.id: u for u in users}.get(row.id)
+            yield row.id in {u.id for u in users}
+            yield row.id in set(row.ids)
+            yield dict(pairs)
+            copy = set(ids)
+            copy.add(row.id)
+    """)
+    assert [(v.code, v.line) for v in violations] == [("CG010", line) for line in (4, 5, 6, 7)]
+
+
+def test_sort_warns_only_for_stable_input_and_key() -> None:
+    violations = algorithmic("""
+    def scan(shifts, users: list, changed: list, sort_key):
+        for shift in shifts:
+            yield sorted(users, key=sort_key)
+            users.sort()
+            yield sorted(shift.users)
+            yield sorted(users, key=lambda u: distance(u, shift))
+            yield sorted(changed)
+            changed.append(shift)
+    """)
+    assert [(v.code, v.line) for v in violations] == [("CG011", 5)]
+
+
+def test_sorted_invariant_input_warns_including_in_comprehensions() -> None:
+    violations = algorithmic("""
+    def scan(groups, rows, key):
+        return [sorted(rows, key=key) for group in groups]
+    """)
+    assert [(v.code, v.line, v.loop_line) for v in violations] == [("CG011", 3, 3)]
+
+
+def test_async_session_heuristic_is_opt_in_and_requires_item_dependency() -> None:
+    source = """
+    from sqlalchemy.ext.asyncio import AsyncSession as DbSession
+    async def lookup(keys, session: "DbSession", uow, cache, func):
+        async for record_id, row in keys:
+            a = await session.get(Row, record_id)
+            b = await uow.session.scalar(select(Row).where(Row.group == row.group))
+            c = await cache.get(record_id)
+            d = await session.execute(static_query)
+            yield func.count(row)
+    """
+    assert not algorithmic(source)
+    assert [(v.code, v.line, v.loop_line, v.severity) for v in algorithmic(source, check_n_plus_one=True)] == [
+        ("CG012", 5, 4, "warning"), ("CG012", 6, 4, "warning"),
+    ]
+
+
+
+
+def test_comprehension_child_slices_and_mapping_views_are_safe() -> None:
+    assert not algorithmic("""
+    def check(rows, dictionaries, attachments):
+        yield any(all(value is None for value in row[:-1]) for row in rows)
+        yield [row for value in dictionaries for row in value.values()]
+        yield [row for attachment in attachments for row in attachment.get("payload", {}).get("buttons", [])]
+    """)
+
+
+def test_sort_of_lookup_result_bound_in_filter_is_not_invariant() -> None:
+    assert not algorithmic("""
+    def check(paths):
+        return {path: sorted(found) for path in paths if (found := scan(path))}
+    """)
+
+
+def test_sql_query_dependency_survives_an_assignment() -> None:
+    violations = algorithmic("""
+    from sqlalchemy.ext.asyncio import AsyncSession
+    async def lookup(keys, session: AsyncSession):
+        for key in keys:
+            query = select(User).where(User.id == key)
+            await session.execute(query)
+            query = select(User)
+            await session.execute(query)
+    """, check_n_plus_one=True)
+    assert [(v.code, v.line, v.loop_line) for v in violations] == [("CG012", 6, 4)]

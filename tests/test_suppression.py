@@ -155,3 +155,18 @@ def process(items: list[int], target: list[int]):
 """
     violations = check_source(source)
     assert len(violations) == 0
+
+
+
+def test_performance_suppressions_accept_new_codes_and_only_comments() -> None:
+    from complexity_guard.config import Config
+
+    source = """
+for row in rows:
+    check(row.id in set(ids))  # noqa: CG010 — rebuilt deliberately
+    check(sorted(users))  # noqa: complexity
+    uow.session.get(User, row.id)  # noqa: CG012
+    capture(sorted(users), "# noqa: CG011")
+"""
+    violations = check_source(source, Config(check_n_plus_one=True))
+    assert [(v.code, v.line) for v in violations] == [("CG011", 6)]

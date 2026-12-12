@@ -168,3 +168,49 @@ def process(items: list[int], targets: list[int]):
         str(file),
     ])
     assert code_disabled == 0
+
+
+
+def test_warning_output_and_fail_threshold(tmp_path, capsys) -> None:
+    file = tmp_path / "sort.py"
+    file.write_text("for handle in handles:\n    yield_result(sorted(rows))\n", encoding="utf-8")
+
+    assert run(["--quiet", str(file)]) == 0
+    captured = capsys.readouterr()
+    assert ":2:18: CG011 warning:" in captured.out
+    assert captured.err == ""
+
+    assert run(["--fail-on=warning", "--format=json", str(file)]) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert [(v["code"], v["severity"], v["loop_line"], v["symbol"]) for v in data] == [
+        ("CG011", "warning", 1, "sorted(rows)"),
+    ]
+    assert run(["--format=github", str(file)]) == 0
+    assert capsys.readouterr().out.startswith("::warning file=")
+
+
+def test_cli_overrides_toml_and_can_demote_performance_errors(tmp_path, capsys) -> None:
+    file = tmp_path / "db.py"
+    file.write_text(
+        "async def lookup(ids: list, rows, uow):\n"
+        "    for row in rows:\n"
+        "        print(row.id in ids)\n"
+        "        await uow.session.get(User, row.id)\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "pyproject.toml"
+    config.write_text(
+        '[tool.complexity-guard]\ncheck-n-plus-one = true\nfail-on = "warning"\n',
+        encoding="utf-8",
+    )
+    args = ["--config", str(config), "--format=json", str(file)]
+    assert run(args + ["--warn-only-performance"]) == 1
+    assert [(v["code"], v["severity"]) for v in json.loads(capsys.readouterr().out)] == [
+        ("CG005", "warning"), ("CG012", "warning"),
+    ]
+    assert run(args + ["--warn-only-performance", "--no-check-n-plus-one", "--fail-on=error"]) == 0
+    assert [(v["code"], v["severity"]) for v in json.loads(capsys.readouterr().out)] == [("CG005", "warning")]
+
+    file.write_text("for a in x:\n    for b in a:\n        for c in b:\n            pass\n", encoding="utf-8")
+    assert run(args + ["--warn-only-performance", "--fail-on=error"]) == 1
+    assert [(v["code"], v["severity"]) for v in json.loads(capsys.readouterr().out)] == [("CG001", "error")]

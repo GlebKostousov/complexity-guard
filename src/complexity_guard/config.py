@@ -31,6 +31,8 @@ _BOOL_FIELDS = (
     "check_linear_in_loop",
     "check_quadratic_methods",
     "check_string_concat",
+    "check_n_plus_one",
+    "warn_only_performance",
 )
 _BOOL_MAP = {"true": True, "false": False}
 
@@ -50,6 +52,10 @@ class Config:
     strict: bool = False
     lang: str = "en"
     exclude: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
+
+    fail_on: str = "error"
+    check_n_plus_one: bool = False
+    warn_only_performance: bool = False
 
     def apply_strict_mode(self) -> None:
         """Примени строгие лимиты при включении строгого режима."""
@@ -103,15 +109,27 @@ def _parse_simple_toml_table(content: str, section: str = "tool.complexity-guard
     in_section = False
     result: dict[str, Any] = {}
 
+    array = ""
     for raw in content.splitlines():
         line = raw.strip()
         if _is_toml_comment_or_empty(line):
+            continue
+        if array:
+            piece = line.split("#", 1)[0].strip()
+            array += " " + piece
+            if piece.endswith("]"):
+                _append_toml_kv(result, array)
+                array = ""
             continue
         if line.startswith("["):
             in_section = line == target_header
             continue
         if in_section:
-            _append_toml_kv(result, line)
+            value = line.partition("=")[2].split("#", 1)[0].strip()
+            if value.startswith("[") and not value.endswith("]"):
+                array = line.split("#", 1)[0]
+            else:
+                _append_toml_kv(result, line)
 
     return result
 
@@ -169,6 +187,8 @@ def _apply_dict_overrides(cfg: Config, data: dict[str, Any]) -> None:
         if key in data:
             setattr(cfg, key, int(data[key]))
     _apply_bool_overrides(cfg, data)
+    if data.get("fail_on") in ("error", "warning"):
+        cfg.fail_on = data["fail_on"]
     if "lang" in data:
         cfg.lang = str(data["lang"]).lower()
     if isinstance(data.get("exclude"), list):
@@ -195,6 +215,9 @@ def get_config(
     strict: bool | None = None,
     lang: str | None = None,
     exclude: Sequence[str] | None = None,
+    fail_on: str | None = None,
+    check_n_plus_one: bool | None = None,
+    warn_only_performance: bool | None = None,
 ) -> Config:
     """Собери итоговую конфигурацию с приоритетом CLI-флагов над pyproject.toml."""
     toml_path = config_file or find_pyproject_toml()
@@ -210,6 +233,9 @@ def get_config(
         "check_linear_in_loop": check_linear_in_loop,
         "check_quadratic_methods": check_quadratic_methods,
         "check_string_concat": check_string_concat,
+        "check_n_plus_one": check_n_plus_one,
+        "warn_only_performance": warn_only_performance,
+        "fail_on": fail_on,
         "max_comprehension_depth": max_comprehension_depth,
         "strict": strict,
         "lang": lang,

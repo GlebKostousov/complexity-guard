@@ -1,0 +1,114 @@
+"""Сообщения и подавления правил Complexity Guard."""
+
+import ast
+from dataclasses import dataclass
+from io import StringIO
+from pathlib import Path
+import re
+import tokenize
+
+
+_MESSAGES = {
+    "ru": {
+        "CG001": "Глубина вложенных циклов {depth} превышает максимум {limit}. Проверьте, можно ли заменить повторный поиск индексом",
+        "CG002": "Функция '{name}' имеет цикломатическую сложность {complexity} (лимит: {limit})",
+        "CG003": "Функция '{name}' содержит {branches} ветвлений (лимит: {limit})",
+        "CG004": "Функция '{name}' содержит {returns} точек выхода return (лимит: {limit})",
+        "CG005": "Линейный поиск '{target}' через '{operator}' может дать O(N×M). Для проверки принадлежности подготовьте set или dict перед циклом",
+        "CG006": "Метод '{method}' на '{target}' может дать O(N×M). {advice}",
+        "CG007": "Накопление строки '{target} += ...' может повторно копировать накопленный текст. Собирайте части в список и соедините через ''.join(...)",
+        "CG008": "Глубина независимых обходов {depth} выше лимита {limit}. Перебор пар может дать O(N×M). Для поиска совпадений подготовьте индекс",
+        "CG009": "'next' повторно просматривает '{target}' и может дать O(N×M). Постройте индекс до цикла, сохраняя первое совпадение для каждого ключа",
+        "CG010": "Индекс '{target}' строится при каждом обращении, что может дать O(N×M). Постройте его до цикла",
+        "CG011": "Повторная сортировка '{target}' может дать O(N×M log M). Проверьте, можно ли один раз отсортировать данные до цикла",
+        "CG012": "'{target}' может выполнять запрос к БД на каждый элемент. Проверьте, можно ли загрузить данные одним запросом или пакетами",
+    },
+    "en": {
+        "CG001": "Loop nesting depth {depth} exceeds limit of {limit}. Consider replacing repeated searches with an index",
+        "CG002": "Function '{name}' has cyclomatic complexity of {complexity} (limit: {limit})",
+        "CG003": "Function '{name}' has {branches} branches (limit: {limit})",
+        "CG004": "Function '{name}' has {returns} returns (limit: {limit})",
+        "CG005": "Linear search '{target}' with '{operator}' can cost O(N×M). Build a set or dict before the loop for membership checks",
+        "CG006": "Method '{method}' on '{target}' can cost O(N×M). {advice}",
+        "CG007": "String accumulation '{target} += ...' can repeatedly copy earlier text. Collect parts and use ''.join(...)",
+        "CG008": "Independent iteration depth {depth} exceeds limit of {limit}. Comparing all pairs can cost O(N×M). Build an index for lookups",
+        "CG009": "'next' rescans '{target}' and can cost O(N×M). Build an index before the loop and preserve the first match for each key",
+        "CG010": "Index '{target}' is rebuilt at each lookup and can cost O(N×M). Build it before the loop",
+        "CG011": "Repeated sorting of '{target}' can cost O(N×M log M). Check whether the data can be sorted once before the loop",
+        "CG012": "'{target}' can issue a database query per item. Consider fetching the data in a single query or in batches",
+    },
+}
+_LOOP_LOCATION = {"ru": "Строка внешнего цикла: {line}.", "en": "Outer loop at line {line}."}
+_ADVICE = {
+    "ru": {
+        "index": "Подготовьте словарь значений и первых позиций до цикла",
+        "count": "Посчитайте частоты до цикла через Counter",
+        "remove": "Соберите удаляемые значения в set и отфильтруйте коллекцию одним проходом",
+        "end": "Для операций в начале очереди используйте deque",
+    },
+    "en": {
+        "index": "Build a lookup with each value's first position before the loop",
+        "count": "Precompute frequencies with Counter before the loop",
+        "remove": "Collect removals in a set and filter the collection in one pass",
+        "end": "Use deque for operations at the front of a queue",
+    },
+}
+_NOQA = re.compile(r"^#\s*noqa\b(?:\s*:\s*([a-z0-9_]+(?:\s*,\s*[a-z0-9_]+)*))?", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Violation:
+    """Результат проверки с координатами операции и внешнего цикла."""
+
+    code: str
+    line: int
+    column: int
+    message: str
+    symbol: str
+    loop_line: int | None = None
+    severity: str = "error"
+
+    def format(self, file_path: str | Path) -> str:
+        prefix = "warning: " if self.severity == "warning" else ""
+        return f"{file_path}:{self.line}:{self.column}: {self.code} {prefix}{self.message}"
+
+
+def display(node: ast.AST) -> str:
+    """Подписать выражение только для найденного нарушения."""
+    label = ast.unparse(node)
+    return label if len(label) <= 100 else label[:97] + "..."
+
+
+def parse_suppressions(source: str) -> dict[int, set[str]]:
+    if "noqa" not in source.lower():
+        return {}
+    result: dict[int, set[str]] = {}
+    try:
+        for token in tokenize.generate_tokens(StringIO(source).readline):
+            if token.type == tokenize.COMMENT and (match := _NOQA.match(token.string)):
+                result[token.start[0]] = (
+                    {code.strip().upper() for code in match[1].split(",")}
+                    if match[1] else {"*"}
+                )
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return result
+
+
+def suppressed(code: str, line: int, suppressions: dict[int, set[str]], header: list[int] | None = None) -> bool:
+    return any(
+        tags.intersection({"*", "COMPLEXITY", code})
+        for candidate in (line, *(header or ()))
+        if (tags := suppressions.get(candidate))
+    )
+
+
+def message(lang: str, code: str, loop_line: int | None = None, **data: object) -> str:
+    if lang not in _MESSAGES:
+        lang = "en"
+    if (advice := data.get("advice")) is not None:
+        data["advice"] = _ADVICE[lang][advice]
+    text = _MESSAGES[lang][code].format(**data)
+    if loop_line is not None:
+        return f"{text}. {_LOOP_LOCATION[lang].format(line=loop_line)}"
+    return text
